@@ -1,0 +1,25 @@
+[package]
+name = "upt-cip2"
+version = "0.1.0"
+edition = "2024"
+description = "CI Perl Mark II"
+repository = "https://github.com/uperl/upt-cip2"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0.104"
+
+
+[package.metadata.deb]
+maintainer = "Nobody <devnull@wdlabs.com>"
+copyright = "Nobody"
+extended-description = """\
+CI Perl Mark II"""
+section = "utils"
+priority = "optional"
+assets = [
+    ["target/release/upt-cip2", "usr/bin/", "755"],
+    ["README.md", "usr/share/doc/upt-cip2/README.md", "644"],
+    ["LICENSE", "usr/share/doc/upt-cip2/LICENSE", "644"],
+]
+
