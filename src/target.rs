@@ -39,6 +39,16 @@ pub struct PerlTarget {
     pub quadmath: bool,
 }
 
+impl Target {
+    /// The command line option that selects this target.
+    pub fn option(&self) -> String {
+        match &self.profile {
+            Some(name) => format!("--profile {name}"),
+            None => format!("--perl {}", self.perl.selector),
+        }
+    }
+}
+
 impl PerlTarget {
     /// The non-default build options, by their configuration names.
     pub fn options(&self) -> Vec<&'static str> {
@@ -90,6 +100,11 @@ pub fn expand(config: &Config) -> Result<Vec<Target>> {
     }
 }
 
+/// The identity of the target for a plain Perl.
+pub fn perl_id(perl: Selector) -> String {
+    format!("perl-{perl}")
+}
+
 /// The target for a plain Perl, whether or not it is in the matrix.
 pub fn for_perl(config: &Config, perl: Selector) -> Result<Target, Vec<String>> {
     let profile = Profile {
@@ -104,7 +119,7 @@ pub fn for_perl(config: &Config, perl: Selector) -> Result<Target, Vec<String>> 
         cpan: Vec::new(),
         post_test: Vec::new(),
     };
-    let mut target = resolve(config, format!("perl-{perl}"), &profile)?;
+    let mut target = resolve(config, perl_id(perl), &profile)?;
     target.profile = None;
     Ok(target)
 }
