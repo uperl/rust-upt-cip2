@@ -52,8 +52,9 @@ container until it is discarded with `stop`.
 
 Perls come from the [`plicease/ciperl`](https://hub.docker.com/r/plicease/ciperl)
 images, on `x86_64` and `i686`, with at most one of the special build options (on
-`i686`, only `debug`). CIP2 checks the Perl in the image and refuses one that is
-not exactly what the target asks for.
+`i686`, only `debug`). Before creating a container, CIP2 checks that Perl and UPT
+work in it, with the target's `env`, and that the Perl is exactly what the target
+asks for.
 
 [UPT](https://github.com/uperl/rust-upt) is installed in every container, set up
 to install modules for the target's Perl. The first use of each architecture
@@ -100,6 +101,8 @@ post_test = [{ shell = "bash", script = "ls blib | wc -l" }]
 * `arch` is one of `x86_64`, `i686`, `aarch64`, `armv7`, `ppc64le`, `riscv64` or
   `s390x`. When omitted, it is the native architecture of wherever the target
   runs.
+* `env` cannot set `HOME`, `PATH`, `PERL5LIB`, `PERL_MB_OPT`, `PERL_MM_OPT` or
+  `XDG_CONFIG_HOME`, which CIP2 uses to provide Perl, its modules and UPT.
 * A hook is an array of arguments, run without a shell, or a table naming the
   shell to use. `hooks.post_test` applies to every target and comes before the
   profile's own `post_test`.

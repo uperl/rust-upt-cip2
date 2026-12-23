@@ -4,7 +4,7 @@
 //! target it belongs to and a digest of the configuration it was created from.
 
 use std::io::IsTerminal;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use anyhow::{Context, Result, bail};
 
@@ -17,6 +17,7 @@ const PROJECT: &str = "org.uperl.cip2.project";
 const TARGET: &str = "org.uperl.cip2.target";
 const CONFIG: &str = "org.uperl.cip2.config";
 const PERL: &str = "org.uperl.cip2.perl";
+const IMAGE: &str = "org.uperl.cip2.image";
 const UPT: &str = "org.uperl.cip2.upt";
 
 /// Where the project is mounted.
@@ -25,7 +26,6 @@ const WORK: &str = "/work";
 /// What a target's container should be, whether or not it exists.
 struct Spec {
     recipe: Recipe,
-    arch: Arch,
     /// Arguments that configure the container, apart from its identity.
     options: Vec<String>,
 }
@@ -50,11 +50,7 @@ impl Spec {
         for (name, value) in &target.env {
             options.push(format!("--env={name}={value}"));
         }
-        Ok(Spec {
-            recipe,
-            arch,
-            options,
-        })
+        Ok(Spec { recipe, options })
     }
 
     fn digest(&self) -> String {
@@ -99,7 +95,13 @@ fn ensure(root: &Path, target: &Target) -> Result<String> {
         return Ok(container.id);
     }
 
-    let image = spec.recipe.prepare(target, spec.arch)?;
+    // Checked before the container exists, and created from the same image ID,
+    // so that no environment is ever left behind unchecked.
+    let image = spec
+        .recipe
+        .prepare()
+        .and_then(|image| spec.recipe.check(&image, &spec.options).map(|()| image))
+        .with_context(|| format!("preparing the environment for '{}'", target.id))?;
     if !target.cpan.is_empty() {
         eprintln!(
             "upt-cip2: note: `cpan` modules are not installed automatically yet: {}",
@@ -115,6 +117,7 @@ fn ensure(root: &Path, target: &Target) -> Result<String> {
         (TARGET, &target.id),
         (CONFIG, &digest),
         (PERL, &target.perl.release.to_string()),
+        (IMAGE, &spec.recipe.image()),
         (UPT, UPT_VERSION),
     ] {
         args.push(format!("--label={name}={value}"));
@@ -162,31 +165,34 @@ pub fn shell(root: &Path, target: &Target, shell: &str) -> Result<u8> {
 }
 
 fn attach(root: &Path, container: &str, command: &[String]) -> Result<u8> {
+    let cwd = std::env::current_dir().context("reading the current directory")?;
     let mut args = vec!["exec".to_string(), "--interactive".to_string()];
     if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
         args.push("--tty".to_string());
         args.push("--env=TERM".to_string());
     }
-    args.push(format!("--workdir={}", workdir(root)));
+    args.push(format!("--workdir={}", workdir(root, &cwd)?));
     args.push(container.to_string());
     args.extend_from_slice(command);
     docker::attach(&args)
 }
 
-/// The container's view of the current directory, or the project root when the
-/// current directory is outside the project.
-fn workdir(root: &Path) -> String {
+/// The container's view of `cwd`, or the project root when `cwd` is outside
+/// the project.
+fn workdir(root: &Path, cwd: &Path) -> Result<String> {
     let mut dir = WORK.to_string();
-    if let Ok(cwd) = std::env::current_dir().and_then(|cwd| cwd.canonicalize())
-        && let Ok(relative) = cwd.strip_prefix(root)
-        && let Some(relative) = relative.to_str()
-    {
-        for part in relative.split(['/', '\\']).filter(|part| !part.is_empty()) {
-            dir.push('/');
-            dir.push_str(part);
+    if let Ok(relative) = cwd.strip_prefix(root) {
+        for part in relative.components() {
+            if let Component::Normal(part) = part {
+                let part = part
+                    .to_str()
+                    .with_context(|| format!("{} is not valid UTF-8", cwd.display()))?;
+                dir.push('/');
+                dir.push_str(part);
+            }
         }
     }
-    dir
+    Ok(dir)
 }
 
 /// One line of `status`.
@@ -262,5 +268,27 @@ mod tests {
         let b = container_name("/b/My Dist", "perl-5.40");
         assert!(a.starts_with("cip2-My-Dist-perl-5.40-"), "{a}");
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn a_new_release_makes_an_environment_stale() {
+        let text = "schema = 1\n[profile.x]\nperl = '5.44'\narch = 'x86_64'";
+        let config = crate::config::Config::parse(text).unwrap();
+        let old = crate::target::expand(&config).unwrap().remove(0);
+        let mut new = old.clone();
+        new.perl.release.patch += 1;
+        let digest = |target| Spec::new("/p", target).unwrap().digest();
+        assert_ne!(digest(&old), digest(&new));
+    }
+
+    #[test]
+    fn working_directories_map_into_the_container() {
+        let map = |cwd| workdir(Path::new("/p"), Path::new(cwd)).unwrap();
+        assert_eq!(map("/p"), "/work");
+        assert_eq!(map("/p/lib/Foo"), "/work/lib/Foo");
+        assert_eq!(map("/elsewhere"), "/work");
+        // On Unix, a backslash is an ordinary character in a name.
+        #[cfg(unix)]
+        assert_eq!(map(r"/p/a\b/c"), r"/work/a\b/c");
     }
 }

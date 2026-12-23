@@ -51,10 +51,34 @@ pub fn succeeds<S: AsRef<OsStr>>(args: &[S]) -> Result<bool> {
     Ok(status.success())
 }
 
-pub fn image_exists(image: &str) -> Result<bool> {
+/// The immutable ID of a local image, or `None` if there is no such image.
+pub fn image_id(image: &str) -> Result<Option<String>> {
     // `images` rather than `inspect`: it succeeds with no output for a missing
     // image, so a docker failure is not mistaken for one.
-    Ok(!capture(&["images", "--quiet", image])?.is_empty())
+    let ids = capture(&["images", "--quiet", "--no-trunc", image])?;
+    Ok(ids.lines().next().map(String::from))
+}
+
+/// Pull `image` unless it is already here, and return a reference to exactly
+/// the image its tag names now.
+pub fn pin(image: &str, platform: &str) -> Result<String> {
+    if image_id(image)?.is_none() {
+        eprintln!("upt-cip2: pulling {image}");
+        capture(&["pull", "--quiet", "--platform", platform, image])
+            .with_context(|| format!("pulling {image}"))?;
+    }
+    let format = "{{range .RepoDigests}}{{println .}}{{end}}";
+    let digests = capture(&["image", "inspect", "--format", format, image])?;
+    let repository = image.rsplit_once(':').map_or(image, |(name, _)| name);
+    digests
+        .lines()
+        .find(|digest| {
+            digest
+                .strip_prefix(repository)
+                .is_some_and(|rest| rest.starts_with('@'))
+        })
+        .map(String::from)
+        .with_context(|| format!("{image} has no registry digest; remove it to have it pulled"))
 }
 
 /// Build an image from a Dockerfile that needs no context. Progress goes to

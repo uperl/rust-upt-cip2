@@ -51,7 +51,44 @@ impl Drop for Project {
     }
 }
 
-const PLAIN: &str = "[matrix]\nperl = ['5.44']";
+/// An exact release, so that neither a new Perl nor a rebuilt image changes
+/// what these tests mean.
+const PLAIN: &str = "[matrix]\nperl = ['5.44.0']";
+
+/// Perl 5.44.0, 32-bit, with debugging. There is no tag for the exact release.
+const DEBUG32: &str =
+    "plicease/ciperl@sha256:40b0898cca516ddb1b95922119fa3198230187d0e9cc85634ac410ca0a1d14da";
+
+/// A local `plicease/ciperl` tag for a known image, removed when dropped. A
+/// tag that already exists is left alone.
+struct BaseTag(Option<String>);
+
+impl BaseTag {
+    fn new(tag: &str, source: &str) -> Self {
+        let docker = |args: &[&str]| {
+            let out = Command::new("docker").args(args).output().unwrap();
+            assert!(out.status.success(), "docker {args:?}: {out:?}");
+            out.stdout
+        };
+        let name = format!("plicease/ciperl:{tag}");
+        if !docker(&["images", "--quiet", &name]).is_empty() {
+            return BaseTag(None);
+        }
+        if docker(&["images", "--quiet", source]).is_empty() {
+            docker(&["pull", "--quiet", source]);
+        }
+        docker(&["tag", source, &name]);
+        BaseTag(Some(name))
+    }
+}
+
+impl Drop for BaseTag {
+    fn drop(&mut self) {
+        if let Some(name) = &self.0 {
+            let _ = Command::new("docker").args(["rmi", name]).output();
+        }
+    }
+}
 
 #[test]
 #[ignore = "needs docker"]
@@ -68,7 +105,7 @@ fn environments_persist_until_stopped() {
     assert!(project.0.join("from-container").exists());
     let status = project.ok(&["status"]);
     assert!(
-        status.contains("perl-5.44") && status.ends_with("running"),
+        status.contains("perl-5.44.0") && status.ends_with("running"),
         "{status}"
     );
 
@@ -82,7 +119,7 @@ fn environments_persist_until_stopped() {
     assert!(project.ok(&["status"]).ends_with("exited"));
     project.ok(&["exec", "--", "test", "-e", "/home/cip/marker"]);
 
-    project.ok(&["stop", "--perl", "5.44"]);
+    project.ok(&["stop", "--perl", "5.44.0"]);
     assert_eq!(project.ok(&["status"]), "");
     project.fails(&["exec", "--", "test", "-e", "/home/cip/marker"]);
     assert!(project.0.join("from-container").exists());
@@ -136,10 +173,10 @@ fn projects_are_isolated() {
 #[test]
 #[ignore = "needs docker"]
 fn a_changed_configuration_does_not_reuse_the_environment() {
-    let project = Project::new("stale", "[profile.x]\nperl = '5.44'\nenv.WHICH = 'old'");
+    let project = Project::new("stale", "[profile.x]\nperl = '5.44.0'\nenv.WHICH = 'old'");
     let which = ["exec", "--", "printenv", "WHICH"];
     assert_eq!(project.ok(&which), "old");
-    project.configure("[profile.x]\nperl = '5.44'\nenv.WHICH = 'new'");
+    project.configure("[profile.x]\nperl = '5.44.0'\nenv.WHICH = 'new'");
     let err = project.fails(&which);
     assert!(err.contains("stop --profile x"), "{err}");
     assert!(project.ok(&["status"]).ends_with("(stale)"));
@@ -154,9 +191,10 @@ fn a_changed_configuration_does_not_reuse_the_environment() {
 #[test]
 #[ignore = "needs docker"]
 fn thirty_two_bit_debug_perl_works_with_networking() {
+    let _base = BaseTag::new("5.44.0-debug32", DEBUG32);
     let project = Project::new(
         "debug32",
-        "[profile.x]\nperl = '5.44'\ndebug = true\narch = 'i686'",
+        "[profile.x]\nperl = '5.44.0'\ndebug = true\narch = 'i686'",
     );
     let size = project.ok(&[
         "exec",
@@ -181,7 +219,10 @@ fn thirty_two_bit_debug_perl_works_with_networking() {
 #[test]
 #[ignore = "needs docker"]
 fn system_packages_are_installed() {
-    let project = Project::new("packages", "[profile.x]\nperl = '5.44'\npackages = ['zsh']");
+    let project = Project::new(
+        "packages",
+        "[profile.x]\nperl = '5.44.0'\npackages = ['zsh']",
+    );
     assert!(
         project
             .ok(&["exec", "--", "zsh", "--version"])
@@ -192,10 +233,61 @@ fn system_packages_are_installed() {
 #[test]
 #[ignore = "needs docker"]
 fn an_image_with_a_different_perl_is_refused() {
-    let project = Project::new("mismatch", "[matrix]\nperl = ['5.38']");
+    // A release that will never exist, unique to this run.
+    let version = format!("5.44.{}", 1_000_000 + std::process::id());
+    let _base = BaseTag::new(&version, "plicease/ciperl:5.44.0");
+    let project = Project::new("mismatch", &format!("[matrix]\nperl = ['{version}']"));
     let err = project.fails(&["exec", "--", "perl", "-v"]);
-    assert!(err.contains("it has Perl 5.38.2, not 5.38.5"), "{err}");
+    assert!(
+        err.contains(&format!("it has Perl 5.44.0, not {version}")),
+        "{err}"
+    );
     assert_eq!(project.ok(&["status"]), "");
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn an_environment_that_breaks_the_toolchain_is_refused() {
+    let project = Project::new(
+        "broken-env",
+        "[profile.x]\nperl = '5.44.0'\nenv.PERL5OPT = '-MNo::Such::Module'",
+    );
+    let err = project.fails(&["exec", "--", "true"]);
+    assert!(
+        err.contains("does not work in the target's environment"),
+        "{err}"
+    );
+    assert_eq!(project.ok(&["status"]), "");
+
+    project.configure("[profile.x]\nperl = '5.44.0'\nenv.PERL5OPT = '-w'");
+    assert_eq!(project.ok(&["exec", "--", "perl", "-e", "print $^W"]), "1");
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn a_cached_image_is_checked_before_use() {
+    // Packages make this image distinct from the other tests'.
+    let project = Project::new("cached", "[profile.x]\nperl = '5.44.0'\npackages = ['ed']");
+    project.ok(&["exec", "--", "true"]);
+    let id = project.ok(&["exec", "--", "hostname"]);
+    let docker = |args: &[&str]| {
+        let out = Command::new("docker").args(args).output().unwrap();
+        assert!(out.status.success(), "docker {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let label = "{{index .Config.Labels \"org.uperl.cip2.image\"}}";
+    let image = docker(&["container", "inspect", "--format", label, &id]);
+    project.ok(&["stop"]);
+
+    // Put something else behind the prepared image's name.
+    docker(&["tag", "plicease/ciperl:5.44.0", &image]);
+    let err = project.fails(&["exec", "--", "true"]);
+    docker(&["rmi", &image]);
+    assert!(
+        err.contains("does not work in the target's environment"),
+        "{err}"
+    );
+    project.ok(&["exec", "--", "true"]);
 }
 
 #[test]

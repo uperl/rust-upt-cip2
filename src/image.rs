@@ -5,11 +5,12 @@
 //! UPT-provisioned Perls can replace them. On top of that base, the prepared
 //! image adds UPT and the target's system packages.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
 use crate::config::Arch;
 use crate::docker;
+use crate::perl::Selector;
 use crate::target::{PerlTarget, Target};
 
 /// The UPT release installed in every container.
@@ -18,15 +19,23 @@ pub const UPT_VERSION: &str = "0.1.5";
 /// Where the container user's CPAN modules are installed.
 const LOCAL_LIB: &str = "/home/cip/perl5";
 
-/// Prints the build configuration of the Perl that runs it, for [`verify`].
-const PROBE: &str = r#"use Config; printf "%vd %d %d %s %d", $^V, $Config{usethreads} ? 1 : 0, $Config{ccflags} =~ /-DDEBUGGING\b/ ? 1 : 0, $Config{nvtype} =~ /128|quad/ ? "quadmath" : $Config{nvtype} eq "long double" ? "longdouble" : "double", $Config{ptrsize}"#;
+/// Prints the build configuration of the Perl that runs it, in the form of
+/// [`Recipe::expected`].
+const PROBE: &str = r#"use Config; printf "%vd threads=%d debug=%d nv=%s ptrsize=%d\n", $^V, $Config{usethreads} ? 1 : 0, $Config{ccflags} =~ /-DDEBUGGING\b/ ? 1 : 0, $Config{nvtype} =~ /128|quad/ ? "quadmath" : $Config{nvtype} eq "long double" ? "longdouble" : "double", $Config{ptrsize}"#;
+
+/// Checks everything a prepared image provides: the Perl on `PATH`, UPT, and
+/// the Perl that UPT uses. `$1` is [`PROBE`].
+const CHECK: &str = r#"set -e; perl -e "$1"; upt --version; upt perl exec -- -e "$1""#;
 
 /// Everything that determines a prepared image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recipe {
     pub platform: &'static str,
-    pub base: String,
-    pub dockerfile: String,
+    builder: &'static str,
+    base: String,
+    /// What [`PROBE`] must print.
+    expected: String,
+    packages: Vec<String>,
 }
 
 impl Recipe {
@@ -39,51 +48,106 @@ impl Recipe {
             Arch::I686 => ("linux/386", "i386/rust:1-bookworm"),
             other => bail!("the container backend does not support {other} yet"),
         };
-        let base = format!("plicease/ciperl:{}", ciperl_tag(&target.perl, arch)?);
-        let dockerfile = dockerfile(builder, &base, &target.packages)?;
         Ok(Recipe {
             platform,
-            base,
-            dockerfile,
+            builder,
+            base: format!("plicease/ciperl:{}", ciperl_tag(&target.perl, arch)?),
+            expected: expected(&target.perl, arch),
+            packages: target.packages.clone(),
         })
     }
 
-    /// The prepared image's name, which changes whenever the recipe does.
+    /// The prepared image's name, which changes whenever the recipe does. The
+    /// expected Perl is part of it: the base is named by selector, and the
+    /// release a selector means can change.
     pub fn image(&self) -> String {
-        let hash = digest(&[self.platform, &self.dockerfile]);
+        let hash = digest(&[self.platform, &self.expected, &self.dockerfile(&self.base)]);
         format!("upt-cip2:{}", &hash[..16])
     }
 
-    /// Build the image unless it already exists.
-    pub fn prepare(&self, target: &Target, arch: Arch) -> Result<String> {
+    /// Build the image unless it already exists, and return its immutable ID.
+    /// The result still has to pass [`Recipe::check`].
+    pub fn prepare(&self) -> Result<String> {
         let image = self.image();
-        if docker::image_exists(&image)? {
-            return Ok(image);
+        if let Some(id) = docker::image_id(&image)? {
+            return Ok(id);
         }
+
+        // The tag can move, so everything from here on uses what it is now.
+        let base = docker::pin(&self.base, self.platform)?;
         eprintln!("upt-cip2: checking the Perl in {}", self.base);
+        // The finished image is checked too. This finds the most likely
+        // problem before spending minutes compiling UPT.
         let probed = docker::capture(&[
             "run",
             "--rm",
             "--platform",
             self.platform,
-            &self.base,
+            &base,
             "perl",
             "-e",
             PROBE,
-        ])
-        .with_context(|| format!("no usable image for target '{}'", target.id))?;
-        verify(&probed, &target.perl, arch)
-            .with_context(|| format!("{} does not match target '{}'", self.base, target.id))?;
+        ])?;
+        compare(&probed, &self.expected).with_context(|| format!("{} is unsuitable", self.base))?;
 
         eprintln!("upt-cip2: preparing the image; the first time, this compiles UPT");
-        match docker::build(&image, self.platform, &self.dockerfile) {
-            Ok(()) => Ok(image),
+        let built = docker::build(&image, self.platform, &self.dockerfile(&base));
+        match (docker::image_id(&image)?, built) {
             // Another command may have finished building the same image, which
             // makes this one fail to name its own. The name identifies the
             // contents, so either will do.
-            Err(_) if docker::image_exists(&image)? => Ok(image),
-            Err(err) => Err(err.context(format!("preparing the image for target '{}'", target.id))),
+            (Some(id), _) => Ok(id),
+            (None, Err(err)) => Err(err),
+            (None, Ok(())) => bail!("docker build did not produce {image}"),
         }
+    }
+
+    /// Check what a container created from image `id` with `options` would
+    /// really run, including the effect of the target's own environment.
+    pub fn check(&self, id: &str, options: &[String]) -> Result<()> {
+        let mut args = vec!["run", "--rm"];
+        args.extend(options.iter().map(String::as_str));
+        args.extend([id, "sh", "-c", CHECK, "sh", PROBE]);
+        let output = docker::capture(&args)
+            .context("Perl or UPT does not work in the target's environment")?;
+
+        let lines: Vec<_> = output.lines().collect();
+        let [perl, upt, upt_perl] = lines[..] else {
+            bail!("unexpected output from Perl and UPT in the target's environment: {output:?}");
+        };
+        compare(perl, &self.expected).context("the Perl on PATH is wrong")?;
+        if upt != format!("upt {UPT_VERSION}") {
+            bail!("the container has {upt}, not upt {UPT_VERSION}");
+        }
+        compare(upt_perl, &self.expected).context("the Perl that UPT uses is wrong")
+    }
+
+    fn dockerfile(&self, base: &str) -> String {
+        let builder = self.builder;
+        // UPT's published Linux binaries need a newer glibc than these images
+        // have, so it is compiled on the same Debian release.
+        let mut text = format!(
+            r#"FROM {builder} AS upt
+RUN cargo install --locked --git https://github.com/uperl/rust-upt --tag v{UPT_VERSION} --root /upt upt
+FROM {base}
+COPY --from=upt /upt/bin/upt /usr/local/bin/upt
+"#
+        );
+        if !self.packages.is_empty() {
+            let mut install = vec!["apt-get", "install", "-y", "--no-install-recommends", "--"];
+            install.extend(self.packages.iter().map(String::as_str));
+            // The JSON form: package names never reach a shell.
+            text += "RUN [\"apt-get\", \"update\"]\n";
+            text += &format!("RUN {}\n", serde_json::json!(install));
+        }
+        // Every variable set here is in `target::PROVISIONED_ENV`.
+        text += &format!(
+            r#"USER cip
+RUN mkdir -p {LOCAL_LIB} ~/.config/upt && printf '%s\n' '[perl]' 'default = "target"' '[perl.target]' 'install-base = "{LOCAL_LIB}"' > ~/.config/upt/config.toml
+ENV PATH={LOCAL_LIB}/bin:$PATH PERL5LIB={LOCAL_LIB}/lib/perl5 PERL_MM_OPT=INSTALL_BASE={LOCAL_LIB} PERL_MB_OPT="--install_base {LOCAL_LIB}"
+"#
+        );
+        text
     }
 }
 
@@ -113,66 +177,34 @@ fn ciperl_tag(perl: &PerlTarget, arch: Arch) -> Result<String> {
     }
 }
 
-/// Compare the output of [`PROBE`] with what was asked for.
-fn verify(probed: &str, perl: &PerlTarget, arch: Arch) -> Result<()> {
-    let [version, threads, debug, nv, ptrsize] = probed.split_whitespace().collect::<Vec<_>>()[..]
-    else {
-        bail!("unexpected output from its Perl: {probed:?}");
-    };
-
-    let release = perl.release.to_string();
-    if version != release {
-        return Err(anyhow!(
-            "it has Perl {version}, not {release}; to test with that one, ask for \"{version}\""
-        ));
-    }
-    let nv_wanted = if perl.quadmath {
+/// What [`PROBE`] prints for exactly the Perl that was asked for.
+fn expected(perl: &PerlTarget, arch: Arch) -> String {
+    let nv = if perl.quadmath {
         "quadmath"
     } else if perl.longdouble {
         "longdouble"
     } else {
         "double"
     };
-    let flag = |on: bool| if on { "1" } else { "0" };
-    let ptrsize_wanted = if arch == Arch::I686 { "4" } else { "8" };
-    for (what, got, want) in [
-        ("threads", threads, flag(perl.threads)),
-        ("debug", debug, flag(perl.debug)),
-        ("floating point type", nv, nv_wanted),
-        ("pointer size", ptrsize, ptrsize_wanted),
-    ] {
-        if got != want {
-            bail!("its Perl has {what} {got}, not {want}");
-        }
-    }
-    Ok(())
+    format!(
+        "{} threads={} debug={} nv={nv} ptrsize={}",
+        perl.release,
+        u8::from(perl.threads),
+        u8::from(perl.debug),
+        if arch == Arch::I686 { 4 } else { 8 },
+    )
 }
 
-fn dockerfile(builder: &str, base: &str, packages: &[String]) -> Result<String> {
-    // UPT's published Linux binaries need a newer glibc than these images
-    // have, so it is compiled on the same Debian release.
-    let mut text = format!(
-        r#"FROM {builder} AS upt
-RUN cargo install --locked --git https://github.com/uperl/rust-upt --tag v{UPT_VERSION} --root /upt upt
-FROM {base}
-COPY --from=upt /upt/bin/upt /usr/local/bin/upt
-RUN ["upt", "--version"]
-"#
-    );
-    if !packages.is_empty() {
-        let mut install = vec!["apt-get", "install", "-y", "--no-install-recommends", "--"];
-        install.extend(packages.iter().map(String::as_str));
-        // The JSON form: package names never reach a shell.
-        text += "RUN [\"apt-get\", \"update\"]\n";
-        text += &format!("RUN {}\n", serde_json::to_string(&install)?);
+fn compare(probed: &str, expected: &str) -> Result<()> {
+    if probed == expected {
+        return Ok(());
     }
-    text += &format!(
-        r#"USER cip
-RUN mkdir -p {LOCAL_LIB} ~/.config/upt && printf '%s\n' '[perl]' 'default = "target"' '[perl.target]' 'install-base = "{LOCAL_LIB}"' > ~/.config/upt/config.toml
-ENV PATH={LOCAL_LIB}/bin:$PATH PERL5LIB={LOCAL_LIB}/lib/perl5 PERL_MM_OPT=INSTALL_BASE={LOCAL_LIB} PERL_MB_OPT="--install_base {LOCAL_LIB}"
-"#
-    );
-    Ok(text)
+    let version = |text: &str| text.split(' ').next().unwrap_or_default().to_string();
+    let (got, want) = (version(probed), version(expected));
+    if got != want && got.parse::<Selector>().is_ok() {
+        bail!("it has Perl {got}, not {want}; to test with that one, ask for \"{got}\"");
+    }
+    bail!("its Perl is \"{probed}\", not \"{expected}\"")
 }
 
 #[cfg(test)]
@@ -223,19 +255,30 @@ mod tests {
 
     #[test]
     fn a_different_perl_is_never_accepted() {
-        let perl = target("perl = '5.38'").perl;
-        verify("5.38.5 0 0 double 8", &perl, Arch::X86_64).unwrap();
-        let err = verify("5.38.2 0 0 double 8", &perl, Arch::X86_64).unwrap_err();
+        let expected = expected(&target("perl = '5.38.5'").perl, Arch::X86_64);
+        compare("5.38.5 threads=0 debug=0 nv=double ptrsize=8", &expected).unwrap();
+        let err = compare("5.38.2 threads=0 debug=0 nv=double ptrsize=8", &expected).unwrap_err();
         assert!(err.to_string().contains("ask for \"5.38.2\""), "{err}");
         for probed in [
             "",
-            "5.38.5 1 0 double 8",
-            "5.38.5 0 1 double 8",
-            "5.38.5 0 0 longdouble 8",
-            "5.38.5 0 0 double 4",
+            "5.38.5 threads=1 debug=0 nv=double ptrsize=8",
+            "5.38.5 threads=0 debug=1 nv=double ptrsize=8",
+            "5.38.5 threads=0 debug=0 nv=longdouble ptrsize=8",
+            "5.38.5 threads=0 debug=0 nv=double ptrsize=4",
         ] {
-            assert!(verify(probed, &perl, Arch::X86_64).is_err(), "{probed}");
+            assert!(compare(probed, &expected).is_err(), "{probed}");
         }
+    }
+
+    #[test]
+    fn a_selector_resolving_to_a_new_release_changes_the_image() {
+        let old = target("perl = '5.44'");
+        let mut new = old.clone();
+        new.perl.release.patch += 1;
+        let old = Recipe::new(&old, Arch::X86_64).unwrap();
+        let new = Recipe::new(&new, Arch::X86_64).unwrap();
+        assert_eq!(old.base, new.base);
+        assert_ne!(old.image(), new.image());
     }
 
     #[test]
@@ -244,6 +287,7 @@ mod tests {
         let odd = "perl = '5.40'\npackages = [\"a\\nRUN evil\", \"$(b)\"]";
         let odd = Recipe::new(&target(odd), Arch::X86_64).unwrap();
         assert_ne!(plain.image(), odd.image());
-        assert!(odd.dockerfile.contains(r#""--","a\nRUN evil","$(b)"]"#));
+        let dockerfile = odd.dockerfile("base");
+        assert!(dockerfile.contains(r#""--","a\nRUN evil","$(b)"]"#));
     }
 }
