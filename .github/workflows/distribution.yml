@@ -1,0 +1,163 @@
+name: Perl distribution
+
+# Tests a Perl distribution as its cip2.toml says. For use by other projects; see
+# "Continuous integration" in README.md.
+
+on:
+  workflow_call:
+    inputs:
+      directory:
+        description: The directory of the distribution in the repository
+        type: string
+        default: .
+      artifact:
+        description: >-
+          The name of the artifact with the distribution archive. If one workflow
+          run calls this more than once, each call needs its own.
+        type: string
+        default: distribution
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    # With pipefail, unlike the default.
+    shell: bash
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.targets.outputs.targets }}
+      archive: ${{ steps.archive.outputs.archive }}
+      sha256: ${{ steps.archive.outputs.sha256 }}
+    steps:
+      # Beside each other, so that CIP2's files do not end up in the archive.
+      - uses: actions/checkout@v7
+        with:
+          path: project
+          # Dist::Zilla plugins can use tags and history.
+          fetch-depth: 0
+          submodules: recursive
+          # The project's code runs with access to the checkout.
+          persist-credentials: false
+
+      # The same revision as this workflow, so that the two always fit.
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: cip2
+          persist-credentials: false
+
+      - name: Compile CIP2
+        run: |
+          cargo install --locked --path cip2 --root "$RUNNER_TEMP/cip2"
+          echo "$RUNNER_TEMP/cip2/bin" >> "$GITHUB_PATH"
+
+      - name: Check the configuration
+        id: targets
+        working-directory: project/${{ inputs.directory }}
+        run: |
+          upt-cip2 check
+          upt-cip2 matrix
+          targets=$(upt-cip2 matrix --json | jq -c '[.targets[] | {
+            id,
+            option: (if .profile then "--profile=" + .profile else "--perl=" + .perl.selector end)
+          }]')
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare the authoring environment
+        working-directory: project/${{ inputs.directory }}
+        run: upt-cip2 exec --author -- perl -V
+
+      - name: Build the archive
+        id: archive
+        working-directory: project/${{ inputs.directory }}
+        run: |
+          built=$(upt-cip2 build --json --output "$RUNNER_TEMP/archive")
+          echo "$built"
+          jq -r '"archive=" + (.path | split("/") | last), "sha256=" + .sha256' \
+            <<< "$built" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.artifact }}
+          path: ${{ runner.temp }}/archive/
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.artifact }}-upt-cip2
+          path: ${{ runner.temp }}/cip2/bin/upt-cip2
+          if-no-files-found: error
+          retention-days: 1
+
+  test:
+    name: ${{ matrix.target.id }}
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      # Each target's result is of interest, whatever the others do.
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.build.outputs.targets) }}
+    env:
+      TARGET: ${{ matrix.target.option }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: project
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.artifact }}
+          path: ${{ runner.temp }}/archive
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.artifact }}-upt-cip2
+          path: ${{ runner.temp }}/bin
+
+      - name: Check the archive and install CIP2
+        env:
+          ARCHIVE: ${{ needs.build.outputs.archive }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          echo "$SHA256  $RUNNER_TEMP/archive/$ARCHIVE" | sha256sum --check
+          # Artifacts do not keep permissions.
+          chmod +x "$RUNNER_TEMP/bin/upt-cip2"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Prepare the environment
+        working-directory: project/${{ inputs.directory }}
+        run: |
+          upt-cip2 show "$TARGET"
+          upt-cip2 exec "$TARGET" -- perl -V
+
+      - name: Test
+        working-directory: project/${{ inputs.directory }}
+        env:
+          ARCHIVE: ${{ needs.build.outputs.archive }}
+        run: upt-cip2 test "$TARGET" --archive "$RUNNER_TEMP/archive/$ARCHIVE"
+
+  # The one check to require: its name does not depend on the targets. It always
+  # runs, since a skipped check would count as a success.
+  result:
+    name: result
+    needs: [build, test]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every job to have succeeded
+        env:
+          BUILD: ${{ needs.build.result }}
+          TEST: ${{ needs.test.result }}
+        run: |
+          echo "build: $BUILD"
+          echo "test:  $TEST"
+          [ "$BUILD" = success ] && [ "$TEST" = success ]

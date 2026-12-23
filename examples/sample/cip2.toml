@@ -1,0 +1,21 @@
+# Tested by .github/workflows/sample.yml, with the workflow that Perl projects use.
+#
+# Exact releases, so that a new Perl or a rebuilt image cannot break CI.
+schema = 1
+
+[build]
+perl = "5.44.0"
+
+[matrix]
+perl = ["5.8.4", "5.44.0"]
+
+[profile.threads]
+perl = "5.40.0"
+threads = true
+# Runs in the unpacked distribution, after its own tests.
+post_test = [["prove", "-bv", "t/sample.t"]]
+
+[profile.debug32]
+perl = "5.40.0"
+arch = "i686"
+debug = true

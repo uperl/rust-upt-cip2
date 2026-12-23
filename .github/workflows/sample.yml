@@ -1,0 +1,22 @@
+name: Sample
+
+# Runs the workflow that Perl projects use, and with it real containers, on a
+# small distribution.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: sample-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  sample:
+    uses: ./.github/workflows/distribution.yml
+    with:
+      directory: examples/sample
