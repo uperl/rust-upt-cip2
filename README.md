@@ -60,7 +60,8 @@ asks for.
 [UPT](https://github.com/uperl/rust-upt) is installed in every container, set up
 to install modules for the target's Perl or, in the authoring environment of a
 Dist::Zilla project, for Dist::Zilla. The first use of each architecture
-compiles it, which takes a few minutes; Docker caches the result.
+compiles it, which takes a few minutes; Docker caches the result. Images are built
+with BuildKit if Docker has it; set `DOCKER_BUILDKIT` to `0` or `1` to choose.
 
 Commands run as the container's `cip` user, whose user ID is 1000. If yours
 differs, they may not be able to write to the project. `i686` containers run

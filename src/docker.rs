@@ -101,6 +101,17 @@ pub fn pin(image: &str, platform: &str) -> Result<String> {
         .with_context(|| format!("{image} has no registry digest; remove it to have it pulled"))
 }
 
+/// Whether the value of `DOCKER_BUILDKIT` asks for BuildKit, or `None` if it
+/// leaves that open. Docker accepts these same values.
+fn chosen_builder(setting: &str) -> Result<Option<bool>> {
+    match setting {
+        "" => Ok(None),
+        "1" | "t" | "T" | "true" | "True" | "TRUE" => Ok(Some(true)),
+        "0" | "f" | "F" | "false" | "False" | "FALSE" => Ok(Some(false)),
+        other => bail!("DOCKER_BUILDKIT must be 0 or 1, not '{other}'"),
+    }
+}
+
 /// Build an image for `platform` from a Dockerfile that needs no context, and
 /// that names the platform of each stage. Progress goes to stderr, keeping
 /// stdout for the command the user asked for.
@@ -109,7 +120,11 @@ pub fn build(image: &str, platform: &str, dockerfile: &str) -> Result<()> {
     // BuildKit labels the image with the platform given here, whatever the last
     // stage has. The legacy builder uses that of the last stage, and given one
     // here, refuses to copy from a stage with another.
-    let buildkit = succeeds(&["buildx", "version"])?;
+    let setting = std::env::var_os("DOCKER_BUILDKIT").unwrap_or_default();
+    let buildkit = match chosen_builder(&setting.to_string_lossy())? {
+        Some(buildkit) => buildkit,
+        None => succeeds(&["buildx", "version"])?,
+    };
     if buildkit {
         args.extend(["--platform", platform]);
     }
@@ -209,5 +224,24 @@ pub fn attach<S: AsRef<OsStr>>(args: &[S]) -> Result<u8> {
             .code()
             .and_then(|code| u8::try_from(code).ok())
             .unwrap_or(1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_explicit_choice_of_builder_is_honored() {
+        for (setting, want) in [
+            ("", None),
+            ("0", Some(false)),
+            ("false", Some(false)),
+            ("1", Some(true)),
+            ("true", Some(true)),
+        ] {
+            assert_eq!(chosen_builder(setting).unwrap(), want, "{setting:?}");
+        }
+        assert!(chosen_builder("legacy").is_err());
     }
 }
