@@ -6,7 +6,7 @@ the successor to [CIP](https://github.com/uperl/cip). See
 [docs/DESIGN.md](docs/DESIGN.md) for the full design.
 
 > **Status:** early development. CIP2 can build a distribution and test it in
-> containers. Native targets and CI integration are still to come.
+> containers, locally and in GitHub Actions. Native targets are still to come.
 
 The executable is `upt-cip2`; with [UPT](https://github.com/uperl/upt) installed
 it is also available as `upt cip2`.
@@ -60,7 +60,8 @@ asks for.
 [UPT](https://github.com/uperl/rust-upt) is installed in every container, set up
 to install modules for the target's Perl or, in the authoring environment of a
 Dist::Zilla project, for Dist::Zilla. The first use of each architecture
-compiles it, which takes a few minutes; Docker caches the result.
+compiles it, which takes a few minutes; Docker caches the result. Images are built
+with BuildKit if Docker has it; set `DOCKER_BUILDKIT` to `0` or `1` to choose.
 
 Commands run as the container's `cip` user, whose user ID is 1000. If yours
 differs, they may not be able to write to the project. `i686` containers run
@@ -126,6 +127,43 @@ The directory of a failed test is kept, and the error says where to find it.
 The distribution's tests and hooks run with `PERL_USE_UNSAFE_INC=0`, so that tests
 relying on `.` in `@INC` fail, unless the target's `env` sets it.
 
+## Continuous integration
+
+This repository has a reusable GitHub Actions workflow. A project with a
+`cip2.toml` needs only this, in a file such as `.github/workflows/cip2.yml`:
+
+```yaml
+name: CIP2
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  cip2:
+    uses: uperl/rust-upt-cip2/.github/workflows/distribution.yml@main
+```
+
+One job builds the archive. Then each target has its own job, which checks that it
+has that same archive, by its checksum, and tests it. A target that fails does not
+stop the others. The archive is kept as an artifact of the run.
+
+For branch protection, require only the check `cip2 / result`. It fails unless
+every other job succeeded, and its name stays the same when the targets change.
+(`cip2` is the name of the job above.)
+
+`directory` and `artifact` can be set using `with`: the directory of the
+distribution, if it is not the root of the repository, and the name of the
+artifact, which must differ if one workflow uses this more than once.
+
+The workflow compiles CIP2 from its own revision, so replace `main` with a commit
+to keep the version from changing. Prepared images are not cached yet, so every
+job also compiles UPT, which takes a few minutes.
+
 ## Configuration
 
 ```toml
@@ -186,3 +224,6 @@ containers need Docker and network access:
 ```sh
 cargo test --test docker -- --ignored
 ```
+
+CI does not run those. It does test the distribution in `examples/sample` in real
+containers, using the same workflow as other projects.
