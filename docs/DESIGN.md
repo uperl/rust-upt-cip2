@@ -301,6 +301,17 @@ Linux OCI containers are the initial natural backend, with Docker as a
 candidate first implementation. Support different Linux base distributions,
 architecture selection, system dependencies and UPT-provisioned Perls.
 
+Every CIP2-managed OCI environment (authoring or target testing) must have
+`upt` installed inside the container and available on PATH. This applies to
+both interactive local environments and ephemeral CI jobs. UPT must run in
+the target environment when provisioning Perl and installing CPAN modules,
+so that it sees the container's OS, architecture, libraries and filesystem.
+The developer must also be able to run `upt` directly from a CIP2 shell.
+A host installation or host-side invocation is not a substitute for this;
+provision the appropriate UPT executable as part of preparing the container,
+without requiring an existing Perl in the image. Record the installed UPT
+version in diagnostics and account for it in toolchain/environment identity.
+
 Separate the base image and toolchain configuration from project-specific
 test configuration. Avoid a forest of hand-maintained Dockerfiles and
 symlinks representing every Perl version and flags combination. Build
@@ -494,7 +505,8 @@ Suggested incremental milestones:
 
 Tests should include config parsing and precedence, matrix expansion,
 unsupported target errors, persistent shell/exec reattachment and cleanup,
-container isolation between projects, distinct Perl/ABI caches, command
+container isolation between projects, availability of UPT in local and CI
+containers, distinct Perl/ABI caches, command
 failure propagation, and delivery of an identical archive to different
 backend targets. The migration should check author settings, historical
 Perl coverage, special profiles and existing required CI checks.
