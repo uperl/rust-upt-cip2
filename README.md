@@ -5,10 +5,8 @@ and build configurations, with the same configuration locally and in CI. It is
 the successor to [CIP](https://github.com/uperl/cip). See
 [docs/DESIGN.md](docs/DESIGN.md) for the full design.
 
-> **Status:** early development. CIP2 can read, validate and expand a project's
-> configuration, build the distribution archive, and run commands and shells in a
-> container for each target. It does not test distributions yet:
-> `install_dependencies`, `cpan` and `post_test` are validated but not acted on.
+> **Status:** early development. CIP2 can build a distribution and test it in
+> containers. Native targets and CI integration are still to come.
 
 The executable is `upt-cip2`; with [UPT](https://github.com/uperl/upt) installed
 it is also available as `upt cip2`.
@@ -21,6 +19,7 @@ it is also available as `upt cip2`.
 | `upt cip2 matrix [--json]` | List every configured test target |
 | `upt cip2 show [TARGET] [--json]` | Show one test target, fully resolved |
 | `upt cip2 build [--output DIR] [--json]` | Build the distribution archive |
+| `upt cip2 test [TARGET \| --all] [--archive FILE]` | Test the distribution |
 | `upt cip2 exec [TARGET] -- COMMAND...` | Run a command in a target's environment |
 | `upt cip2 shell [TARGET] [--shell NAME]` | Open an interactive shell, `bash` by default |
 | `upt cip2 bash [TARGET]`, `zsh [TARGET]` | Open that shell |
@@ -41,8 +40,8 @@ only environment); if there are several, that is an error.
 
 Exit status is 0 on success, 1 on failure and 2 for a command line error. `exec`
 and the shells exit with the status of what they ran.
-`matrix` fails if no targets are configured, so that CI cannot pass by testing
-nothing.
+`test` fails if any target does. `matrix` and `test --all` fail if no targets are
+configured, so that CI cannot pass by testing nothing.
 
 ## Environments
 
@@ -98,6 +97,34 @@ pre_build = [["upt", "cpan", "install", "File::ShareDir::Install"]]
 
 If a build fails, its directory is kept, and the error says where to find it with
 `upt cip2 shell --author`.
+
+## Testing
+
+`upt cip2 test` builds the archive once, then tests that same archive in the
+environment of each selected target, one after another. `--archive FILE` tests an
+existing archive instead, and needs no authoring environment. For each target:
+
+1. The archive is unpacked in a new directory in the container.
+2. The target's `cpan` modules and, unless `test.install_dependencies` is false,
+   the distribution's required modules are installed with UPT, without running
+   their own tests. Modules that are already good enough are left as they are.
+3. The distribution is configured, built and tested. If it requires another version
+   of Perl, the target fails, whether or not dependencies are installed.
+4. The `post_test` hooks run in the unpacked distribution. It is built there but
+   not installed, so use `prove -b` to test it.
+
+A target that fails does not stop the others. A line for each goes to standard
+output, and everything else to standard error:
+
+```
+PASS  perl-5.8.4  5.8.4
+FAIL  threads     5.40.5
+```
+
+The directory of a failed test is kept, and the error says where to find it.
+
+The distribution's tests and hooks run with `PERL_USE_UNSAFE_INC=0`, so that tests
+relying on `.` in `@INC` fail, unless the target's `env` sets it.
 
 ## Configuration
 

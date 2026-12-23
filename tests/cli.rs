@@ -180,3 +180,24 @@ fn discovery_errors_are_reported() {
     assert!(stderr.contains("Permission denied"), "{stderr}");
     assert!(stderr.contains("private"), "{stderr}");
 }
+
+#[test]
+fn test_rejects_selections_that_make_no_sense() {
+    let project = Scratch::new(&[("cip2.toml", design_example())]);
+    assert!(project.fails(&["test"]).contains("29 targets"));
+    assert!(
+        project
+            .fails(&["test", "--author"])
+            .contains("not a test target")
+    );
+    let both = project.run(&["test", "--all", "--perl", "5.40"]);
+    assert_eq!(both.status.code(), Some(2));
+    let err = project.fails(&["test", "--perl", "5.40", "--archive", "none.tar.gz"]);
+    assert!(err.contains("none.tar.gz"), "{err}");
+    let empty = Scratch::new(&[("dist.ini", "")]);
+    assert!(
+        empty
+            .fails(&["test", "--all"])
+            .contains("no targets are configured")
+    );
+}

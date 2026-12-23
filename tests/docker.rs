@@ -631,3 +631,192 @@ fn archives_listed_in_manifest_are_kept() {
         assert!(list.contains(&format!("Foo-1.00/{file}\n")), "{list}");
     }
 }
+
+/// A distribution whose tests check what they are run with.
+fn testable(name: &str, toml: &str, test: &str) -> Project {
+    let project = Project::new(name, &format!("[build]\nperl = '5.44.0'\n{toml}"));
+    write_module(&project, "1.00");
+    // Test::More is always present, and Convert::Base32 never is.
+    let makefile = "use ExtUtils::MakeMaker;
+WriteMakefile(NAME => 'Foo', VERSION_FROM => 'lib/Foo.pm',
+    PREREQ_PM => { 'Test::More' => 0, 'Convert::Base32' => '0.02' });";
+    std::fs::write(project.0.join("Makefile.PL"), makefile).unwrap();
+    std::fs::create_dir_all(project.0.join("t")).unwrap();
+    let test = format!("use Test::More tests => 1;\nuse Foo;\nuse Convert::Base32;\n{test}\n");
+    std::fs::write(project.0.join("t/foo.t"), test).unwrap();
+    project
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn every_target_tests_the_same_archive_and_one_failure_does_not_stop_the_rest() {
+    let project = testable(
+        "test-all",
+        "[matrix]\nperl = ['5.8.4', '5.44.0']
+[profile.broken]\nperl = '5.44.0'\nenv.BREAK = '1'
+[profile.a-hook]\nperl = '5.44.0'\npost_test = [['test', '-f', 'blib/lib/Foo.pm'], ['false']]",
+        "ok !$ENV{BREAK};",
+    );
+    let out = project.run_in(&project.0, &["test", "--all"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "PASS  perl-5.8.4   5.8.4
+PASS  perl-5.44.0  5.44.0
+FAIL  a-hook       5.44.0
+FAIL  broken       5.44.0\n",
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr.matches("building with ExtUtils::MakeMaker").count(),
+        1
+    );
+    assert!(
+        stderr.contains("post_test hook [\"false\"] failed"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("2 of 4 targets failed"), "{stderr}");
+
+    // Only failures leave a directory, and the message says where it is.
+    let count = ["--", "sh", "-c", "ls -d ~/test.* 2> /dev/null | wc -l"];
+    let left = |select: [&str; 2]| project.ok(&[&["exec"], &select[..], &count[..]].concat());
+    assert_eq!(left(["--perl", "5.8.4"]), "0");
+    assert_eq!(left(["--profile", "broken"]), "1");
+    let dir = stderr
+        .split("broken: to look into it, see ")
+        .nth(1)
+        .unwrap();
+    let test = format!("{}/t/foo.t", dir.split(' ').next().unwrap());
+    project.ok(&["exec", "--profile", "broken", "--", "test", "-f", &test]);
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn a_supplied_archive_is_tested_without_the_project() {
+    let source = testable("archive-source", "", "ok 1;");
+    build(&source);
+    let archive = source.0.join("out/Foo-1.00.tar.gz");
+    let archive = archive.to_str().unwrap();
+
+    // Nothing here could be built, and no authoring environment is made.
+    let project = Project::new("archive", PLAIN);
+    assert_eq!(
+        project.ok(&["test", "--archive", archive]),
+        "PASS  perl-5.44.0  5.44.0"
+    );
+    assert!(!project.ok(&["status"]).contains("author"));
+
+    let bad = project.0.join("bad.tar.gz");
+    std::fs::write(&bad, "not an archive").unwrap();
+    let err = project.fails(&["test", "--archive", bad.to_str().unwrap()]);
+    assert!(err.contains("unpacking"), "{err}");
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn dependencies_are_installed_only_when_asked_for_and_needed() {
+    let project = testable(
+        "deps",
+        &format!("[test]\ninstall_dependencies = false\n{PLAIN}"),
+        "ok 1;",
+    );
+    let err = project.fails(&["test"]);
+    assert!(err.contains("Can't locate Convert/Base32.pm"), "{err}");
+    assert!(!err.contains("installing dependencies"), "{err}");
+
+    project.configure(&format!("[build]\nperl = '5.44.0'\n{PLAIN}"));
+    let test = || {
+        let out = project.run_in(&project.0, &["test"]);
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let first = test();
+    assert!(
+        first.contains("installing dependencies: Convert::Base32\n"),
+        "{first}"
+    );
+    let second = test();
+    assert!(!second.contains("perl-5.44.0: installing"), "{second}");
+
+    // `cpan` modules are installed as well as the distribution's own.
+    project.configure(
+        "[build]\nperl = '5.44.0'\n[profile.x]\nperl = '5.44.0'\ncpan = ['Text::Glob']
+post_test = [['perl', '-MText::Glob', '-e1']]",
+    );
+    test();
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn an_unsupported_perl_is_a_failure_even_without_installing_dependencies() {
+    let project = testable("old-perl", "", "ok 1;");
+    // Nothing else is missing, so that only the Perl version can fail.
+    let makefile = "use ExtUtils::MakeMaker;
+WriteMakefile(NAME => 'Foo', VERSION_FROM => 'lib/Foo.pm', MIN_PERL_VERSION => '5.010');";
+    std::fs::write(project.0.join("Makefile.PL"), makefile).unwrap();
+    std::fs::write(project.0.join("t/foo.t"), "print qq{1..1\\nok 1\\n};").unwrap();
+    for install in [true, false] {
+        project.configure(&format!(
+            "[build]\nperl = '5.44.0'\n[test]\ninstall_dependencies = {install}
+[matrix]\nperl = ['5.8.4', '5.44.0']"
+        ));
+        let out = project.run_in(&project.0, &["test", "--all"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "FAIL  perl-5.8.4   5.8.4\nPASS  perl-5.44.0  5.44.0\n",
+            "install_dependencies = {install}: {stderr}"
+        );
+        assert!(
+            stderr.contains("the distribution requires Perl 5.010, and this is 5.8.4"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+#[ignore = "needs docker"]
+fn an_archive_cannot_redirect_the_test_to_the_checkout() {
+    let project = testable("symlink", PLAIN, "ok 1;");
+    let files = || {
+        let out = Command::new("find").arg(&project.0).output().unwrap();
+        let mut files: Vec<_> = out.stdout.split(|b| *b == b'\n').map(Vec::from).collect();
+        files.sort();
+        files
+    };
+    let scratch = project.0.join("scratch");
+    std::fs::create_dir_all(scratch.join("Foo-1.00")).unwrap();
+    std::os::unix::fs::symlink("/work", scratch.join("link")).unwrap();
+    std::os::unix::fs::symlink("Foo-1.00", scratch.join("alias")).unwrap();
+    let archive = project.0.join("bad.tar.gz");
+    std::fs::write(&archive, "").unwrap();
+    let before = files();
+    for entries in [&["link"][..], &["Foo-1.00", "alias"], &["Foo-1.00", "link"]] {
+        let status = Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&scratch)
+            .args(entries)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let err = project.fails(&["test", "--archive", archive.to_str().unwrap()]);
+        // Before the assertion on the message: this is what matters.
+        assert_eq!(files(), before, "{entries:?} changed the checkout: {err}");
+        assert!(
+            err.contains("the archive does not contain exactly one directory"),
+            "{entries:?}: {err}"
+        );
+    }
+    let left = project.ok(&[
+        "exec",
+        "--",
+        "sh",
+        "-c",
+        "ls -d ~/test.* 2> /dev/null | wc -l",
+    ]);
+    assert_eq!(left, "0");
+}

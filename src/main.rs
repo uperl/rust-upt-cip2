@@ -2,10 +2,11 @@
 
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 
@@ -17,8 +18,11 @@ mod git;
 mod image;
 mod perl;
 mod project;
+mod requirement;
 mod target;
+mod testing;
 
+use build::Archive;
 use perl::Selector;
 use project::{Location, Project};
 use target::Target;
@@ -61,6 +65,17 @@ enum Command {
         /// Print JSON, including the archive's checksum
         #[arg(long)]
         json: bool,
+    },
+    /// Test the distribution in the environment of each selected target
+    Test {
+        #[command(flatten)]
+        selection: Selection,
+        /// Test every configured target
+        #[arg(long, conflicts_with = "Selection")]
+        all: bool,
+        /// Test this archive instead of building one
+        #[arg(long, value_name = "FILE")]
+        archive: Option<PathBuf>,
     },
     /// Run a command in a target's environment
     Exec {
@@ -216,6 +231,11 @@ fn run(cli: Cli) -> Result<u8> {
                 format!("{}\n", archive.path.display())
             }
         }
+        Command::Test {
+            selection,
+            all,
+            archive,
+        } => return test(&project, &selection, all, archive.as_deref()),
         Command::Exec { selection, command } => {
             return environment::exec(&project.root, &selection.select(&project)?, &command);
         }
@@ -228,11 +248,94 @@ fn run(cli: Cli) -> Result<u8> {
         Command::Status => status(&project)?,
         Command::Stop { .. } | Command::StopAll => unreachable!("handled above"),
     };
+    print(&output)?;
+    Ok(0)
+}
+
+fn print(output: &str) -> Result<()> {
     match std::io::stdout().write_all(output.as_bytes()) {
         // The reader (such as `head`) has seen enough.
-        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(0),
-        result => Ok(result.map(|()| 0)?),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        result => Ok(result?),
     }
+}
+
+/// Test one archive in every selected target, and print a line for each. A
+/// target that fails does not stop the others.
+fn test(project: &Project, selection: &Selection, all: bool, archive: Option<&Path>) -> Result<u8> {
+    let targets = if all {
+        configured(project)?
+    } else if selection.author {
+        bail!("the authoring environment is not a test target");
+    } else {
+        vec![selection.select(project)?]
+    };
+
+    // Deleted when it goes out of scope, after the last test.
+    let built;
+    let archive = match archive {
+        Some(path) => Archive::open(path)?,
+        None => {
+            built = TempDir::new()?;
+            build::build(project, &built.0)?
+        }
+    };
+    let name = archive.path.file_name().unwrap_or_default().display();
+    eprintln!("upt-cip2: testing {name}, sha256 {}", archive.sha256);
+
+    let width = targets.iter().map(|t| t.id.len()).max().unwrap_or(0);
+    let mut out = String::new();
+    let mut failed = 0;
+    for target in &targets {
+        let id = &target.id;
+        let release = target.perl.release.to_string();
+        let options = target.perl.options().join(" ");
+        eprintln!("upt-cip2: {id}: Perl {release} {options}");
+        let result = match testing::test(&project.root, target, &archive) {
+            Ok(()) => "PASS",
+            Err(err) => {
+                eprintln!("upt-cip2: {id}: {err:#}");
+                failed += 1;
+                "FAIL"
+            }
+        };
+        writeln!(out, "{result}  {id:width$}  {release}")?;
+    }
+    print(&out)?;
+    if failed > 0 {
+        eprintln!("upt-cip2: {failed} of {} targets failed", targets.len());
+    }
+    Ok(u8::from(failed > 0))
+}
+
+/// A directory that is deleted when dropped.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Result<Self> {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let name = format!("upt-cip2-{}-{nanos}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        // Fails if it exists, so it cannot be someone else's.
+        std::fs::create_dir(&path).with_context(|| format!("creating {}", path.display()))?;
+        Ok(TempDir(path))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Every configured target. Having none is an error, so that CI does not pass
+/// by testing nothing.
+fn configured(project: &Project) -> Result<Vec<Target>> {
+    let targets = target::expand(&project.config)?;
+    if targets.is_empty() {
+        bail!("no targets are configured; add [matrix] or [profile.NAME] to cip2.toml");
+    }
+    Ok(targets)
 }
 
 fn status(project: &Project) -> Result<String> {
@@ -281,11 +384,7 @@ fn matrix(project: &Project, json: bool) -> Result<String> {
         targets: Vec<Target>,
     }
 
-    let targets = target::expand(&project.config)?;
-    // An error, so that CI does not pass by testing nothing.
-    if targets.is_empty() {
-        bail!("no targets are configured; add [matrix] or [profile.NAME] to cip2.toml");
-    }
+    let targets = configured(project)?;
     if json {
         return to_json(&Matrix { targets });
     }

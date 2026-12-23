@@ -1,9 +1,10 @@
 //! A thin layer over the `docker` command line.
 
 use std::ffi::OsStr;
+use std::fs::File;
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -25,17 +26,35 @@ fn command<S: AsRef<OsStr>>(args: &[S]) -> Command {
     command
 }
 
+/// Run docker and collect its output and status.
+pub fn output<S: AsRef<OsStr>>(args: &[S]) -> Result<Output> {
+    command(args)
+        .stdin(Stdio::null())
+        .output()
+        .context("running docker")
+}
+
 /// Run docker and return its trimmed stdout. On failure, the error carries
 /// docker's own message.
 pub fn capture<S: AsRef<OsStr>>(args: &[S]) -> Result<String> {
-    let out = command(args)
-        .stdin(Stdio::null())
+    text(output(args)?)
+}
+
+/// As [`capture`], with a file as standard input.
+pub fn capture_with_input<S: AsRef<OsStr>>(args: &[S], input: &Path) -> Result<String> {
+    let input = File::open(input).with_context(|| format!("reading {}", input.display()))?;
+    let output = command(args)
+        .stdin(input)
         .output()
         .context("running docker")?;
-    if !out.status.success() {
-        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    text(output)
+}
+
+fn text(output: Output) -> Result<String> {
+    if !output.status.success() {
+        bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
     }
-    Ok(String::from_utf8(out.stdout)
+    Ok(String::from_utf8(output.stdout)
         .context("docker wrote invalid UTF-8")?
         .trim()
         .to_string())
