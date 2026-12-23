@@ -1,0 +1,323 @@
+//! Resolving configured and requested targets into concrete ones.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Result, anyhow, bail};
+use serde::Serialize;
+
+use crate::config::{Arch, Config, Hook, Profile};
+use crate::perl::{Release, Selector};
+
+/// First stable series whose `Configure` supports quadmath.
+const QUADMATH_MINOR: u32 = 22;
+
+/// Starts the identity of every plain Perl target. No profile may use it: any
+/// plain Perl can be requested, so checking only the matrix is not enough.
+const PERL_ID_PREFIX: &str = "perl-";
+
+/// One fully resolved test target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Target {
+    /// Stable job identity: the profile name, or `perl-<selector>`. It is built
+    /// from the selector rather than the release, so that a new Perl release
+    /// does not rename a job.
+    pub id: String,
+    pub profile: Option<String>,
+    pub perl: PerlTarget,
+    /// `None` leaves the choice to the backend: its native architecture.
+    pub arch: Option<Arch>,
+    pub install_dependencies: bool,
+    pub env: BTreeMap<String, String>,
+    pub packages: Vec<String>,
+    pub cpan: Vec<String>,
+    pub post_test: Vec<Hook>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PerlTarget {
+    pub selector: Selector,
+    pub release: Release,
+    pub threads: bool,
+    pub debug: bool,
+    pub longdouble: bool,
+    pub quadmath: bool,
+}
+
+impl PerlTarget {
+    /// The non-default build options, by their configuration names.
+    pub fn options(&self) -> Vec<&'static str> {
+        [
+            ("threads", self.threads),
+            ("debug", self.debug),
+            ("longdouble", self.longdouble),
+            ("quadmath", self.quadmath),
+        ]
+        .into_iter()
+        .filter_map(|(name, on)| on.then_some(name))
+        .collect()
+    }
+}
+
+/// Expand the whole configuration: matrix entries in the order they are
+/// written, then profiles by name. Reports every problem, not just the first.
+pub fn expand(config: &Config) -> Result<Vec<Target>> {
+    let mut targets = Vec::new();
+    let mut problems = Vec::new();
+
+    let entries = config
+        .matrix
+        .perl
+        .iter()
+        .map(|&perl| for_perl(config, perl));
+    let profiles = config
+        .profile
+        .iter()
+        .map(|(name, profile)| for_profile(config, name, profile));
+    for result in entries.chain(profiles) {
+        match result {
+            Ok(target) => targets.push(target),
+            Err(found) => problems.extend(found),
+        }
+    }
+
+    let mut seen = BTreeSet::new();
+    for target in &targets {
+        if !seen.insert(&target.id) {
+            problems.push(format!("more than one target is named '{}'", target.id));
+        }
+    }
+
+    match problems.as_slice() {
+        [] => Ok(targets),
+        [problem] => Err(anyhow!("{problem}")),
+        _ => bail!("{} problems:\n  {}", problems.len(), problems.join("\n  ")),
+    }
+}
+
+/// The target for a plain Perl, whether or not it is in the matrix.
+pub fn for_perl(config: &Config, perl: Selector) -> Result<Target, Vec<String>> {
+    let profile = Profile {
+        perl,
+        arch: None,
+        threads: false,
+        debug: false,
+        longdouble: false,
+        quadmath: false,
+        env: BTreeMap::new(),
+        packages: Vec::new(),
+        cpan: Vec::new(),
+        post_test: Vec::new(),
+    };
+    let mut target = resolve(config, format!("{PERL_ID_PREFIX}{perl}"), &profile)?;
+    target.profile = None;
+    Ok(target)
+}
+
+fn for_profile(config: &Config, name: &str, profile: &Profile) -> Result<Target, Vec<String>> {
+    let mut problems = Vec::new();
+    if name.starts_with(PERL_ID_PREFIX) {
+        problems.push(format!(
+            "names starting with '{PERL_ID_PREFIX}' are reserved for plain Perl targets"
+        ));
+    }
+    let target = resolve(config, name.to_string(), profile)
+        .map_err(|found| problems.extend(found))
+        .ok();
+    target.filter(|_| problems.is_empty()).ok_or_else(|| {
+        problems
+            .into_iter()
+            .map(|problem| format!("profile '{name}': {problem}"))
+            .collect()
+    })
+}
+
+fn resolve(config: &Config, id: String, profile: &Profile) -> Result<Target, Vec<String>> {
+    let mut problems = Vec::new();
+
+    if !valid_id(&id) {
+        problems.push(
+            "the name must start with a letter or digit and contain only \
+             letters, digits, '.', '_' and '-'"
+                .to_string(),
+        );
+    }
+    if profile.longdouble && profile.quadmath {
+        problems.push("longdouble and quadmath cannot be combined".to_string());
+    }
+    for (name, value) in &profile.env {
+        if name.is_empty() || name.contains(['=', '\0']) {
+            problems.push(format!("invalid environment variable name {name:?}"));
+        }
+        if value.contains('\0') {
+            problems.push(format!("the value of env.{name} contains a NUL character"));
+        }
+    }
+    for (setting, values) in [("packages", &profile.packages), ("cpan", &profile.cpan)] {
+        if values.iter().any(|value| value.contains('\0')) {
+            problems.push(format!("{setting} contains a NUL character"));
+        }
+    }
+
+    let release = profile
+        .perl
+        .resolve()
+        .map_err(|problem| problems.push(problem))
+        .ok();
+    if let Some(release) = release
+        && profile.quadmath
+        && release.minor < QUADMATH_MINOR
+    {
+        problems.push(format!(
+            "quadmath needs Perl 5.{QUADMATH_MINOR} or newer, not {release}"
+        ));
+    }
+
+    let Some(release) = release.filter(|_| problems.is_empty()) else {
+        return Err(problems);
+    };
+    Ok(Target {
+        profile: Some(id.clone()),
+        id,
+        perl: PerlTarget {
+            selector: profile.perl,
+            release,
+            threads: profile.threads,
+            debug: profile.debug,
+            longdouble: profile.longdouble,
+            quadmath: profile.quadmath,
+        },
+        arch: profile.arch,
+        install_dependencies: config.test.install_dependencies,
+        env: profile.env.clone(),
+        packages: profile.packages.clone(),
+        cpan: profile.cpan.clone(),
+        post_test: [&config.hooks.post_test[..], &profile.post_test[..]].concat(),
+    })
+}
+
+/// Identities end up in container names, paths and CI job names.
+fn valid_id(id: &str) -> bool {
+    id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn expand_str(body: &str) -> Result<Vec<Target>> {
+        expand(&Config::parse(&format!("schema = 1\n{body}")).unwrap())
+    }
+
+    fn error(body: &str) -> String {
+        expand_str(body).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn expansion_order_is_matrix_then_profiles_by_name() {
+        let targets = expand_str(
+            r#"
+            [profile.b]
+            perl = "5.40"
+            [profile.a]
+            perl = "5.40"
+            threads = true
+            [matrix]
+            perl = ["5.40", "5.8.4", "5.8"]
+            "#,
+        )
+        .unwrap();
+        let got: Vec<_> = targets
+            .iter()
+            .map(|t| (t.id.as_str(), t.perl.release.to_string()))
+            .collect();
+        let want = [
+            ("perl-5.40", "5.40.5"),
+            ("perl-5.8.4", "5.8.4"),
+            ("perl-5.8", "5.8.9"),
+            ("a", "5.40.5"),
+            ("b", "5.40.5"),
+        ];
+        assert_eq!(got, want.map(|(id, release)| (id, release.to_string())));
+        assert_eq!(targets[3].perl.options(), ["threads"]);
+    }
+
+    #[test]
+    fn no_configured_targets_expands_to_nothing() {
+        assert_eq!(expand_str("").unwrap(), []);
+    }
+
+    #[test]
+    fn duplicate_identities_are_rejected() {
+        assert!(error("[matrix]\nperl = [\"5.40\", \"5.40\"]").contains("'perl-5.40'"));
+    }
+
+    #[test]
+    fn generated_identities_are_reserved() {
+        // Rejected even with no matrix: `--perl 5.40` would generate the same
+        // identity for a different Perl.
+        let err = error("[profile.\"perl-5.40\"]\nperl = \"5.40\"\nthreads = true");
+        assert!(err.contains("profile 'perl-5.40'"), "{err}");
+        assert!(err.contains("reserved"), "{err}");
+    }
+
+    #[test]
+    fn nul_is_rejected_in_strings_passed_to_processes() {
+        for setting in [
+            r#"env.X = "a\u0000b""#,
+            r#"packages = ["a\u0000b"]"#,
+            r#"cpan = ["a\u0000b"]"#,
+        ] {
+            let err = error(&format!("[profile.x]\nperl = \"5.40\"\n{setting}"));
+            assert!(err.contains("NUL"), "{setting}: {err}");
+        }
+    }
+
+    #[test]
+    fn every_problem_is_reported() {
+        let err = error(
+            r#"
+            [matrix]
+            perl = ["5.4"]
+            [profile.both]
+            perl = "5.40"
+            longdouble = true
+            quadmath = true
+            [profile.old]
+            perl = "5.20"
+            quadmath = true
+            [profile."a b"]
+            perl = "5.40"
+            env."X=Y" = "1"
+            "#,
+        );
+        for want in [
+            "5 problems",
+            "series 5.4 ",
+            "profile 'both': longdouble and quadmath",
+            "profile 'old': quadmath needs Perl 5.22",
+            "profile 'a b': the name must",
+            "\"X=Y\"",
+        ] {
+            assert!(err.contains(want), "missing {want:?} in {err}");
+        }
+    }
+
+    #[test]
+    fn global_post_test_hooks_run_before_the_profiles() {
+        let targets = expand_str(
+            r#"
+            [hooks]
+            post_test = [["global"]]
+            [profile.x]
+            perl = "5.40"
+            post_test = [["profile"]]
+            "#,
+        )
+        .unwrap();
+        let hooks: Vec<_> = targets[0].post_test.iter().map(Hook::to_string).collect();
+        assert_eq!(hooks, [r#"["global"]"#, r#"["profile"]"#]);
+    }
+}
