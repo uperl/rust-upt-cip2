@@ -1,5 +1,6 @@
 //! Locating the project and its configuration.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -25,12 +26,10 @@ impl Location {
     /// The project configured at `config`, or else by the nearest `cip2.toml`
     /// at or above the current directory.
     pub fn find(config: Option<&Path>) -> Result<Self> {
-        // Resolved, so that a project is the same one however it is reached.
-        let cwd = std::env::current_dir()
-            .and_then(|cwd| cwd.canonicalize())
-            .context("reading the current directory")?;
+        let cwd = std::env::current_dir().context("reading the current directory")?;
         if let Some(path) = config {
             let path = cwd.join(path);
+            // Resolved, so that a project is the same one however it is reached.
             let root = path
                 .parent()
                 .unwrap_or(&cwd)
@@ -45,9 +44,7 @@ impl Location {
         let mut root = cwd.as_path();
         for dir in cwd.ancestors() {
             let path = dir.join(CONFIG_FILE);
-            // Only a missing file moves on; any other failure is reported by
-            // the load rather than mistaken for an unconfigured project.
-            if path.symlink_metadata().is_ok() {
+            if exists(&path)? {
                 return Ok(Location {
                     root: dir.to_path_buf(),
                     config_path: Some(path),
@@ -55,7 +52,7 @@ impl Location {
             }
             // A repository boundary is the project root: a cip2.toml above it
             // belongs to something else.
-            if dir.join(".git").exists() {
+            if exists(&dir.join(".git"))? {
                 root = dir;
                 break;
             }
@@ -97,5 +94,30 @@ impl Project {
                     self.root.display()
                 )
             })
+    }
+}
+
+/// Whether there is anything at `path`. A dangling symlink counts, so that
+/// loading it reports the problem. Only a missing file is a "no": any other
+/// failure is an error, rather than a reason to look elsewhere.
+fn exists(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("looking for {}", path.display())),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_missing_file_does_not_exist() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        assert!(exists(&manifest).unwrap());
+        assert!(!exists(&manifest.with_file_name("no-such-file")).unwrap());
+        // Not a directory, which is not the same as not found.
+        assert!(exists(&manifest.join("cip2.toml")).is_err());
     }
 }

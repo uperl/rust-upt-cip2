@@ -151,3 +151,32 @@ fn invalid_authoring_perl_fails_check() {
     let project = Scratch::new(&[("cip2.toml", toml)]);
     assert!(project.fails(&["check"]).contains("build.perl"));
 }
+
+#[test]
+fn a_profile_cannot_share_an_identity_with_a_plain_perl() {
+    let toml = "schema = 1\n[profile.\"perl-5.40\"]\nperl = \"5.40\"\nthreads = true";
+    let project = Scratch::new(&[("cip2.toml", toml)]);
+    for selection in [["--profile", "perl-5.40"], ["--perl", "5.40"]] {
+        let err = project.fails(&["show", selection[0], selection[1]]);
+        assert!(err.contains("reserved"), "{err}");
+    }
+}
+
+/// A directory that cannot be searched must not be passed over in favor of an
+/// ancestor's configuration. (Root can search every directory.)
+#[cfg(unix)]
+#[test]
+fn discovery_errors_are_reported() {
+    let toml = "schema = 1\n[build]\ntype = \"makemaker\"";
+    let project = Scratch::new(&[("cip2.toml", toml), ("private/sub/x", "")]);
+    let script = r#"chmod 600 ..; "$0" check; status=$?; chmod 700 ..; exit $status"#;
+    let out = Command::new("sh")
+        .args(["-c", script, env!("CARGO_BIN_EXE_upt-cip2")])
+        .current_dir(project.0.join("private/sub"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(stderr.contains("Permission denied"), "{stderr}");
+    assert!(stderr.contains("private"), "{stderr}");
+}
