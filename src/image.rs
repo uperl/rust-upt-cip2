@@ -27,11 +27,16 @@ const PROBE: &str = r#"use Config; printf "%vd threads=%d debug=%d nv=%s ptrsize
 /// the Perl that UPT uses. `$1` is [`PROBE`].
 const CHECK: &str = r#"set -e; perl -e "$1"; upt --version; upt perl exec -- -e "$1""#;
 
+/// Where everything that needs the network happens. Not the multi-platform
+/// image: Docker's legacy builder does not tell its platforms apart in its
+/// cache, and would copy in a UPT built for another architecture.
+const BUILDER: &str = "--platform=linux/amd64 amd64/rust:1-bookworm";
+
 /// Everything that determines a prepared image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recipe {
     pub platform: &'static str,
-    builder: &'static str,
+    arch: Arch,
     base: String,
     /// What [`PROBE`] must print.
     expected: String,
@@ -41,17 +46,14 @@ pub struct Recipe {
 
 impl Recipe {
     pub fn new(target: &Target, arch: Arch) -> Result<Self> {
-        // The architecture-specific Rust images: Docker's legacy builder does
-        // not tell the platforms of a multi-platform image apart in its cache,
-        // and would copy in a UPT built for another architecture.
-        let (platform, builder) = match arch {
-            Arch::X86_64 => ("linux/amd64", "amd64/rust:1-bookworm"),
-            Arch::I686 => ("linux/386", "i386/rust:1-bookworm"),
+        let platform = match arch {
+            Arch::X86_64 => "linux/amd64",
+            Arch::I686 => "linux/386",
             other => bail!("the container backend does not support {other} yet"),
         };
         Ok(Recipe {
             platform,
-            builder,
+            arch,
             base: format!("plicease/ciperl:{}", ciperl_tag(&target.perl, arch)?),
             expected: expected(&target.perl, arch),
             packages: target.packages.clone(),
@@ -93,7 +95,7 @@ impl Recipe {
         compare(&probed, &self.expected).with_context(|| format!("{} is unsuitable", self.base))?;
 
         eprintln!("upt-cip2: preparing the image; the first time, this compiles UPT");
-        let built = docker::build(&image, self.platform, &self.dockerfile(&base));
+        let built = docker::build(&image, &self.dockerfile(&base));
         match (docker::image_id(&image)?, built) {
             // Another command may have finished building the same image, which
             // makes this one fail to name its own. The name identifies the
@@ -125,22 +127,30 @@ impl Recipe {
     }
 
     fn dockerfile(&self, base: &str) -> String {
-        let builder = self.builder;
         // UPT's published Linux binaries need a newer glibc than these images
         // have, so it is compiled on the same Debian release.
-        let mut text = format!(
-            r#"FROM {builder} AS upt
-RUN cargo install --locked --git https://github.com/uperl/rust-upt --tag v{UPT_VERSION} --root /upt upt
-FROM {base}
+        let upt = format!(
+            "--locked --git https://github.com/uperl/rust-upt --tag v{UPT_VERSION} --root /upt upt"
+        );
+        let platform = self.platform;
+        let mut text = if self.arch == Arch::I686 {
+            self.dockerfile_i686(base, &upt)
+        } else {
+            format!(
+                r#"FROM {BUILDER} AS upt
+RUN cargo install {upt}
+FROM --platform={platform} {base}
 COPY --from=upt /upt/bin/upt /usr/local/bin/upt
 "#
-        );
+            )
+        };
         if !self.packages.is_empty() {
-            let mut install = vec!["apt-get", "install", "-y", "--no-install-recommends", "--"];
-            install.extend(self.packages.iter().map(String::as_str));
-            // The JSON form: package names never reach a shell.
-            text += "RUN [\"apt-get\", \"update\"]\n";
-            text += &format!("RUN {}\n", serde_json::json!(install));
+            text += &if self.arch == Arch::I686 {
+                self.install_packages(&["apt-get", "--no-download"])
+            } else {
+                String::from("RUN [\"apt-get\", \"update\"]\n")
+                    + &self.install_packages(&["apt-get"])
+            };
         }
         // Modules are installed for whatever the container is for. With
         // Dist::Zilla, that is Dist::Zilla itself, so that its plugins, hooks
@@ -166,6 +176,58 @@ ENV PATH={local_lib}/bin:{bin}$PATH PERL5LIB={perl5lib} PERL_MM_OPT=INSTALL_BASE
 "#
         );
         text
+    }
+
+    /// The stages before the packages are installed, for a 32-bit image. The
+    /// default seccomp profile of some Docker versions blocks socketcall(2),
+    /// which 32-bit glibc uses for all networking, and a build cannot choose
+    /// another. So UPT is cross-compiled, and packages are downloaded by a
+    /// 64-bit apt that is told what the image has and where it gets packages.
+    fn dockerfile_i686(&self, base: &str, upt: &str) -> String {
+        let platform = self.platform;
+        let mut text = format!(
+            r#"FROM --platform={platform} {base} AS base
+FROM {BUILDER} AS upt
+RUN apt-get update && apt-get install -y --no-install-recommends gcc-multilib && rustup target add i686-unknown-linux-gnu
+RUN cargo install --target i686-unknown-linux-gnu {upt}
+"#
+        );
+        if !self.packages.is_empty() {
+            let apt = [
+                "apt-get",
+                "--option=APT::Architecture=i386",
+                "--option=APT::Architectures=i386",
+                "--option=Dir::Etc=/base/apt",
+                "--option=Dir::State::status=/base/status",
+                "--option=Dir::State::lists=/base/lists",
+                "--option=Dir::Cache::archives=/base/archives",
+            ];
+            let update = serde_json::json!([&apt[..], &["update"]].concat());
+            text += &format!(
+                r#"FROM {BUILDER} AS packages
+COPY --from=base /etc/apt /base/apt
+COPY --from=base /var/lib/dpkg/status /base/status
+RUN mkdir -p /base/lists/partial /base/archives/partial
+RUN {update}
+"#
+            );
+            text += &self.install_packages(&[&apt[..], &["--download-only"]].concat());
+        }
+        text += "FROM base\nCOPY --from=upt /upt/bin/upt /usr/local/bin/upt\n";
+        if !self.packages.is_empty() {
+            text += "COPY --from=packages /base/lists /var/lib/apt/lists\n";
+            text += "COPY --from=packages /base/archives /var/cache/apt/archives\n";
+        }
+        text
+    }
+
+    /// An instruction that installs the packages with the given apt command.
+    fn install_packages(&self, apt: &[&str]) -> String {
+        let mut install = apt.to_vec();
+        install.extend(["install", "-y", "--no-install-recommends", "--"]);
+        install.extend(self.packages.iter().map(String::as_str));
+        // The JSON form: package names never reach a shell.
+        format!("RUN {}\n", serde_json::json!(install))
     }
 }
 
@@ -307,5 +369,22 @@ mod tests {
         assert_ne!(plain.image(), odd.image());
         let dockerfile = odd.dockerfile("base");
         assert!(dockerfile.contains(r#""--","a\nRUN evil","$(b)"]"#));
+    }
+
+    #[test]
+    fn nothing_uses_the_network_in_a_32_bit_stage() {
+        let target = target("perl = '5.40'\npackages = ['zsh']");
+        let dockerfile = Recipe::new(&target, Arch::I686).unwrap().dockerfile("base");
+        let mut stage = "";
+        for line in dockerfile.lines() {
+            if line.starts_with("FROM ") {
+                stage = line;
+            } else if !stage.starts_with("FROM --platform=linux/amd64 ") {
+                let online = line.contains("apt-get") && !line.contains("--no-download")
+                    || line.contains("cargo");
+                assert!(!online, "{stage}: {line}");
+            }
+        }
+        assert!(stage.starts_with("FROM base"), "{dockerfile}");
     }
 }
