@@ -1,0 +1,314 @@
+//! The `cip2.toml` schema: parsing and the types it produces.
+//!
+//! This layer checks each value on its own. Rules that span settings (such as
+//! conflicting build options) are applied when targets are resolved, in
+//! [`crate::target`].
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::Path;
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor, value};
+use serde::{Deserialize, Serialize};
+
+use crate::perl::Selector;
+
+/// The only schema version this release understands.
+pub const SCHEMA: i64 = 1;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// Checked separately, before the rest of the file: see [`Config::parse`].
+    #[serde(rename = "schema")]
+    _schema: i64,
+    #[serde(default)]
+    pub build: Build,
+    #[serde(default)]
+    pub test: Test,
+    #[serde(default)]
+    pub matrix: Matrix,
+    #[serde(default)]
+    pub profile: BTreeMap<String, Profile>,
+    #[serde(default)]
+    pub hooks: Hooks,
+    /// Settings owned by the author tooling. CIP2 requires only that this is a
+    /// table, and does not interpret what is in it.
+    #[serde(default, rename = "author")]
+    _author: toml::Table,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Build {
+    /// Detected from the project's files when omitted.
+    #[serde(rename = "type")]
+    pub kind: Option<BuildType>,
+    /// The authoring Perl, independent of every target's Perl.
+    pub perl: Option<Selector>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BuildType {
+    DistZilla,
+    ModuleBuild,
+    Makemaker,
+}
+
+impl BuildType {
+    /// Detect the build type from the files at the project root. A project
+    /// with both `Build.PL` and `Makefile.PL` is Module::Build, as in
+    /// `upt dist`.
+    pub fn detect(root: &Path) -> Option<Self> {
+        [
+            ("dist.ini", BuildType::DistZilla),
+            ("Build.PL", BuildType::ModuleBuild),
+            ("Makefile.PL", BuildType::Makemaker),
+        ]
+        .into_iter()
+        .find(|(file, _)| root.join(file).is_file())
+        .map(|(_, kind)| kind)
+    }
+}
+
+impl fmt::Display for BuildType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.serialize(f)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Test {
+    pub install_dependencies: bool,
+}
+
+impl Default for Test {
+    fn default() -> Self {
+        Test {
+            install_dependencies: true,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Matrix {
+    pub perl: Vec<Selector>,
+}
+
+/// A named target that is not part of the matrix.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub perl: Selector,
+    pub arch: Option<Arch>,
+    #[serde(default)]
+    pub threads: bool,
+    #[serde(default)]
+    pub debug: bool,
+    #[serde(default)]
+    pub longdouble: bool,
+    #[serde(default)]
+    pub quadmath: bool,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// System packages, in the naming of the target's distribution.
+    #[serde(default)]
+    pub packages: Vec<String>,
+    /// CPAN modules beyond the distribution's own prerequisites.
+    #[serde(default)]
+    pub cpan: Vec<String>,
+    #[serde(default)]
+    pub post_test: Vec<Hook>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Arch {
+    #[serde(rename = "x86_64")]
+    X86_64,
+    I686,
+    Aarch64,
+    Armv7,
+    Ppc64le,
+    Riscv64,
+    S390x,
+}
+
+impl fmt::Display for Arch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.serialize(f)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Hooks {
+    /// Run in the authoring environment, before the distribution is built.
+    pub pre_build: Vec<Hook>,
+    /// Run in every target environment, before the profile's own `post_test`.
+    pub post_test: Vec<Hook>,
+}
+
+/// A command to run: an argument vector, or a script for a named shell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum Hook {
+    Command(Vec<String>),
+    Shell(ShellHook),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShellHook {
+    pub shell: String,
+    pub script: String,
+}
+
+impl fmt::Display for Hook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Hook::Command(argv) => write!(f, "{argv:?}"),
+            Hook::Shell(hook) => write!(f, "{}: {:?}", hook.shell, hook.script),
+        }
+    }
+}
+
+// Written by hand because a derived untagged enum reports every mistake as
+// "data did not match any variant".
+impl<'de> Deserialize<'de> for Hook {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct HookVisitor;
+
+        impl<'de> Visitor<'de> for HookVisitor {
+            type Value = Hook;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str(
+                    "a command as an array of strings, or a table with `shell` and `script`",
+                )
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Hook, A::Error> {
+                let argv = Vec::<String>::deserialize(value::SeqAccessDeserializer::new(seq))?;
+                if argv.first().is_none_or(String::is_empty) {
+                    return Err(de::Error::custom("a hook command must name a program"));
+                }
+                Ok(Hook::Command(argv))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Hook, A::Error> {
+                let hook = ShellHook::deserialize(value::MapAccessDeserializer::new(map))?;
+                if hook.shell.is_empty() {
+                    return Err(de::Error::custom("a shell hook must name a shell"));
+                }
+                Ok(Hook::Shell(hook))
+            }
+        }
+
+        deserializer.deserialize_any(HookVisitor)
+    }
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        Self::parse(&text).with_context(|| format!("invalid configuration {}", path.display()))
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        // The schema version comes first: a file written for a newer schema
+        // should say so, not complain about settings this release lacks.
+        let table: toml::Table = toml::from_str(text).map_err(|err| anyhow!("{err}"))?;
+        match table.get("schema") {
+            None => bail!("missing `schema`; add `schema = {SCHEMA}` at the top of the file"),
+            Some(toml::Value::Integer(SCHEMA)) => {}
+            Some(other) => {
+                bail!("unsupported schema {other}; this version of upt-cip2 supports {SCHEMA}")
+            }
+        }
+        toml::from_str(text).map_err(|err| anyhow!("{err}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn error(body: &str) -> String {
+        format!(
+            "{:#}",
+            Config::parse(&format!("schema = 1\n{body}")).unwrap_err()
+        )
+    }
+
+    #[test]
+    fn schema_is_required_and_checked_before_other_settings() {
+        assert!(
+            Config::parse("")
+                .unwrap_err()
+                .to_string()
+                .contains("missing `schema`")
+        );
+        let err = Config::parse("schema = 2\nnovel = true")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unsupported schema 2"), "{err}");
+    }
+
+    #[test]
+    fn unknown_settings_are_rejected_outside_author() {
+        for body in [
+            "nope = 1",
+            "[build]\nnope = 1",
+            "[test]\nnope = 1",
+            "[matrix]\nnope = 1",
+            "[hooks]\nnope = 1",
+            "[profile.x]\nperl = \"5.40\"\nnope = 1",
+        ] {
+            let err = error(body);
+            assert!(err.contains("unknown field `nope`"), "{body}: {err}");
+        }
+        Config::parse("schema = 1\n[author.anything]\nnope = [1, 2]").unwrap();
+    }
+
+    #[test]
+    fn unquoted_perl_version_is_explained() {
+        let err = error("[matrix]\nperl = [5.40]");
+        assert!(err.contains("must be a quoted string"), "{err}");
+        assert!(err.contains("line 3"), "{err}");
+    }
+
+    #[test]
+    fn hooks_are_commands_or_explicit_shell_scripts() {
+        let config = Config::parse(
+            r#"
+            schema = 1
+            [hooks]
+            pre_build = [
+                ["perl", "tools/generate.pl"],
+                { shell = "bash", script = "a | b" },
+            ]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.hooks.pre_build,
+            [
+                Hook::Command(vec!["perl".into(), "tools/generate.pl".into()]),
+                Hook::Shell(ShellHook {
+                    shell: "bash".into(),
+                    script: "a | b".into()
+                }),
+            ]
+        );
+
+        assert!(error("[hooks]\npost_test = [\"prove -l\"]").contains("array of strings"));
+        assert!(error("[hooks]\npost_test = [[]]").contains("must name a program"));
+        assert!(error("[hooks]\npost_test = [{ script = \"x\" }]").contains("shell"));
+    }
+}
