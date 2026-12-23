@@ -93,7 +93,6 @@ jobs:
           name: ${{ inputs.artifact }}-upt-cip2
           path: ${{ runner.temp }}/cip2/bin/upt-cip2
           if-no-files-found: error
-          retention-days: 1
 
   test:
     name: ${{ matrix.target.id }}
