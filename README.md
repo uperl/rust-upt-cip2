@@ -108,7 +108,8 @@ existing archive instead, and needs no authoring environment. For each target:
 2. The target's `cpan` modules and, unless `test.install_dependencies` is false,
    the distribution's required modules are installed with UPT, without running
    their own tests. Modules that are already good enough are left as they are.
-3. The distribution is configured, built and tested.
+3. The distribution is configured, built and tested. If it requires another version
+   of Perl, the target fails, whether or not dependencies are installed.
 4. The `post_test` hooks run in the unpacked distribution. It is built there but
    not installed, so use `prove -b` to test it.
 

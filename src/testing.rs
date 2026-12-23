@@ -24,7 +24,8 @@ mkdir dist
 tar -xzf archive -C dist
 rm archive
 name=$(ls -A dist)
-if [ ! -d "dist/$name" ] || [ -z "$name" ]; then
+# A link could lead out of here, and into the checkout.
+if [ -z "$name" ] || [ -L "dist/$name" ] || [ ! -d "dist/$name" ]; then
     echo "the archive does not contain exactly one directory" >&2
     exit 1
 fi
@@ -140,14 +141,16 @@ impl Run<'_> {
         let extra = self.target.cpan.iter().map(|m| (m.clone(), Vec::new()));
         self.install("configured CPAN modules", extra.collect())?;
 
-        let step = self.upt_json("pre-configure")?;
+        let required = self.upt_json("pre-configure")?.requirements();
+        self.check_perl(&required)?;
         if self.target.install_dependencies {
-            self.install("configure dependencies", step.requirements())?;
+            self.install("configure dependencies", required)?;
         }
         self.announce("configuring");
-        let step = self.upt_json("configure")?;
+        let required = self.upt_json("configure")?.requirements();
+        self.check_perl(&required)?;
         if self.target.install_dependencies {
-            self.install("dependencies", step.requirements())?;
+            self.install("dependencies", required)?;
         }
         for (what, step) in [("building", "build"), ("testing", "test")] {
             self.announce(what);
@@ -198,15 +201,22 @@ impl Run<'_> {
         Ok(step)
     }
 
-    /// Install whatever does not meet the requirements already.
-    fn install(&self, what: &str, mut required: Requirements) -> Result<()> {
-        // Perl itself is what is being tested, and is never replaced.
-        for version in required.remove("perl").unwrap_or_default() {
-            let release = self.target.perl.release.to_string();
-            if !requirement::satisfied(&version, &release)? {
+    /// Fail if the distribution does not support this Perl. MakeMaker may only
+    /// warn about it.
+    fn check_perl(&self, required: &Requirements) -> Result<()> {
+        let release = self.target.perl.release.to_string();
+        for version in required.get("perl").into_iter().flatten() {
+            if !requirement::satisfied(version, &release)? {
                 bail!("the distribution requires Perl {version}, and this is {release}");
             }
         }
+        Ok(())
+    }
+
+    /// Install whatever does not meet the requirements already.
+    fn install(&self, what: &str, mut required: Requirements) -> Result<()> {
+        // Perl itself is what is being tested, and is never replaced.
+        required.remove("perl");
         let missing = self.unmet(&required)?;
         if missing.is_empty() {
             return Ok(());

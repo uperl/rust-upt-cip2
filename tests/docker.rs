@@ -749,12 +749,73 @@ post_test = [['perl', '-MText::Glob', '-e1']]",
 
 #[test]
 #[ignore = "needs docker"]
-fn an_unsupported_perl_is_a_failure_and_not_a_skip() {
-    let project = testable("old-perl", "[matrix]\nperl = ['5.8.4']", "ok 1;");
-    let path = project.0.join("Makefile.PL");
-    let makefile = std::fs::read_to_string(&path).unwrap();
-    let makefile = makefile.replace("NAME =>", "MIN_PERL_VERSION => '5.010', NAME =>");
-    std::fs::write(&path, makefile).unwrap();
-    let err = project.fails(&["test"]);
-    assert!(err.contains("1 of 1 targets failed"), "{err}");
+fn an_unsupported_perl_is_a_failure_even_without_installing_dependencies() {
+    let project = testable("old-perl", "", "ok 1;");
+    // Nothing else is missing, so that only the Perl version can fail.
+    let makefile = "use ExtUtils::MakeMaker;
+WriteMakefile(NAME => 'Foo', VERSION_FROM => 'lib/Foo.pm', MIN_PERL_VERSION => '5.010');";
+    std::fs::write(project.0.join("Makefile.PL"), makefile).unwrap();
+    std::fs::write(project.0.join("t/foo.t"), "print qq{1..1\\nok 1\\n};").unwrap();
+    for install in [true, false] {
+        project.configure(&format!(
+            "[build]\nperl = '5.44.0'\n[test]\ninstall_dependencies = {install}
+[matrix]\nperl = ['5.8.4', '5.44.0']"
+        ));
+        let out = project.run_in(&project.0, &["test", "--all"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "FAIL  perl-5.8.4   5.8.4\nPASS  perl-5.44.0  5.44.0\n",
+            "install_dependencies = {install}: {stderr}"
+        );
+        assert!(
+            stderr.contains("the distribution requires Perl 5.010, and this is 5.8.4"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn an_archive_cannot_redirect_the_test_to_the_checkout() {
+    let project = testable("symlink", PLAIN, "ok 1;");
+    let files = || {
+        let out = Command::new("find").arg(&project.0).output().unwrap();
+        let mut files: Vec<_> = out.stdout.split(|b| *b == b'\n').map(Vec::from).collect();
+        files.sort();
+        files
+    };
+    let scratch = project.0.join("scratch");
+    std::fs::create_dir_all(scratch.join("Foo-1.00")).unwrap();
+    std::os::unix::fs::symlink("/work", scratch.join("link")).unwrap();
+    std::os::unix::fs::symlink("Foo-1.00", scratch.join("alias")).unwrap();
+    let archive = project.0.join("bad.tar.gz");
+    std::fs::write(&archive, "").unwrap();
+    let before = files();
+    for entries in [&["link"][..], &["Foo-1.00", "alias"], &["Foo-1.00", "link"]] {
+        let status = Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&scratch)
+            .args(entries)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let err = project.fails(&["test", "--archive", archive.to_str().unwrap()]);
+        // Before the assertion on the message: this is what matters.
+        assert_eq!(files(), before, "{entries:?} changed the checkout: {err}");
+        assert!(
+            err.contains("the archive does not contain exactly one directory"),
+            "{entries:?}: {err}"
+        );
+    }
+    let left = project.ok(&[
+        "exec",
+        "--",
+        "sh",
+        "-c",
+        "ls -d ~/test.* 2> /dev/null | wc -l",
+    ]);
+    assert_eq!(left, "0");
 }
