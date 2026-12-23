@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use crate::config::{BuildType, Config};
+use crate::target::{self, Target};
 
 pub const CONFIG_FILE: &str = "cip2.toml";
 
@@ -82,6 +83,11 @@ impl Location {
 }
 
 impl Project {
+    /// The environment the distribution is built in.
+    pub fn author(&self) -> Result<Target> {
+        target::author(&self.config, self.build_type()?).map_err(anyhow::Error::msg)
+    }
+
     pub fn build_type(&self) -> Result<BuildType> {
         self.config
             .build

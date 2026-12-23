@@ -9,9 +9,11 @@ use anyhow::{Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 
+mod build;
 mod config;
 mod docker;
 mod environment;
+mod git;
 mod image;
 mod perl;
 mod project;
@@ -48,6 +50,15 @@ enum Command {
         #[command(flatten)]
         selection: Selection,
         /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Build the distribution archive and print its path
+    Build {
+        /// Put the archive in this directory
+        #[arg(long, value_name = "DIR", default_value = ".")]
+        output: PathBuf,
+        /// Print JSON, including the archive's checksum
         #[arg(long)]
         json: bool,
     },
@@ -96,11 +107,17 @@ struct Selection {
     /// Select a plain Perl, whether or not it is in the matrix
     #[arg(long, value_name = "VERSION")]
     perl: Option<Selector>,
+    /// Select the authoring environment, where the distribution is built
+    #[arg(long)]
+    author: bool,
 }
 
 impl Selection {
     /// The identity of the selected target, whether or not it is configured.
     fn id(&self) -> Option<String> {
+        if self.author {
+            return Some(target::AUTHOR_ID.to_string());
+        }
         let perl = self.perl.map(target::perl_id);
         self.profile.clone().or(perl)
     }
@@ -109,6 +126,9 @@ impl Selection {
     /// used; there is no default among several.
     fn select(&self, project: &Project) -> Result<Target> {
         let targets = target::expand(&project.config)?;
+        if self.author {
+            return project.author();
+        }
         if let Some(perl) = self.perl {
             return target::for_perl(&project.config, perl)
                 .map_err(|problems| anyhow!(problems.join("; ")));
@@ -184,6 +204,18 @@ fn run(cli: Cli) -> Result<u8> {
                 describe(&target)?
             }
         }
+        Command::Build { output, json } => {
+            // Settings that only testing uses should still not be found
+            // invalid after a long build.
+            target::expand(&project.config)?;
+            let archive = build::build(&project, &output)?;
+            if json {
+                to_json(&archive)?
+            } else {
+                eprintln!("upt-cip2: sha256 {}", archive.sha256);
+                format!("{}\n", archive.path.display())
+            }
+        }
         Command::Exec { selection, command } => {
             return environment::exec(&project.root, &selection.select(&project)?, &command);
         }
@@ -207,6 +239,9 @@ fn status(project: &Project) -> Result<String> {
     let targets = target::expand(&project.config)?;
     let all = environment::status(&project.root, |id| {
         // An environment made with --perl need not be in the matrix.
+        if id == target::AUTHOR_ID {
+            return project.author().ok();
+        }
         let configured = targets.iter().find(|target| target.id == id).cloned();
         configured.or_else(|| {
             let perl = id.strip_prefix("perl-")?.parse().ok()?;
@@ -228,14 +263,7 @@ fn status(project: &Project) -> Result<String> {
 fn check(project: &Project) -> Result<String> {
     let targets = target::expand(&project.config)?;
     let build_type = project.build_type()?;
-    let selector = project
-        .config
-        .build
-        .perl
-        .unwrap_or_else(Selector::latest_stable);
-    let release = selector
-        .resolve()
-        .map_err(|problem| anyhow!("build.perl: {problem}"))?;
+    let release = project.author()?.perl.release;
 
     let mut out = String::new();
     match &project.config_path {

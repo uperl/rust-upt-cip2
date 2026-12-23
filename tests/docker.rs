@@ -320,3 +320,314 @@ fn shells_get_a_terminal_and_missing_ones_are_explained() {
     // The shell's exit leaves the environment running.
     assert!(project.ok(&["status"]).ends_with("running"));
 }
+
+/// Build, and return the archive's file name and contents listing.
+fn build(project: &Project) -> (String, String) {
+    let json: serde_json::Value =
+        serde_json::from_str(&project.ok(&["build", "--output", "out", "--json"])).unwrap();
+    let path = json["path"].as_str().unwrap();
+    let sum = Command::new("sha256sum").arg(path).output().unwrap();
+    let sum = String::from_utf8(sum.stdout).unwrap();
+    assert_eq!(sum.split(' ').next(), json["sha256"].as_str());
+    let list = Command::new("tar").args(["tzf", path]).output().unwrap();
+    assert!(list.status.success(), "{list:?}");
+    let name = Path::new(path).file_name().unwrap().to_str().unwrap();
+    (name.to_string(), String::from_utf8(list.stdout).unwrap())
+}
+
+fn write_module(project: &Project, version: &str) {
+    let text = format!("package Foo;\n# ABSTRACT: Test\nour $VERSION = '{version}';\n1;\n");
+    std::fs::write(project.0.join("lib/Foo.pm"), text).unwrap();
+}
+
+const MAKEFILE_PL: &str = "use ExtUtils::MakeMaker;
+WriteMakefile(NAME => 'Foo', VERSION_FROM => 'lib/Foo.pm');
+";
+
+#[test]
+#[ignore = "needs docker"]
+fn makemaker_builds_the_current_tree_and_leaves_it_alone() {
+    let hooks = "[hooks]
+        pre_build = [
+            ['touch', 'lib/A B.pm'],
+            { shell = 'bash', script = 'echo $((1 + 1)) > lib/two.txt' },
+        ]";
+    let project = Project::new("mm", &format!("[build]\nperl = '5.44.0'\n{hooks}"));
+    write_module(&project, "1.00");
+    std::fs::write(project.0.join("Makefile.PL"), MAKEFILE_PL).unwrap();
+    std::fs::write(project.0.join("Foo-0.99.tar.gz"), "stale").unwrap();
+    let (name, list) = build(&project);
+    assert_eq!(name, "Foo-1.00.tar.gz");
+    assert!(!list.contains(".tar.gz"), "{list}");
+    for file in ["lib/Foo.pm", "lib/two.txt", "META.json"] {
+        assert!(list.contains(&format!("Foo-1.00/{file}\n")), "{list}");
+    }
+    let mut left: Vec<_> = std::fs::read_dir(&project.0)
+        .unwrap()
+        .chain(std::fs::read_dir(project.0.join("lib")).unwrap())
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        [
+            "Foo-0.99.tar.gz",
+            "Foo.pm",
+            "Makefile.PL",
+            "cip2.toml",
+            "lib",
+            "out"
+        ]
+    );
+
+    // A changed tree is never answered with the previous archive.
+    write_module(&project, "1.01");
+    let (name, list) = build(&project);
+    assert_eq!(name, "Foo-1.01.tar.gz");
+    // Nor does it contain the previous one, which is in the project's `out`.
+    assert!(!list.contains(".tar.gz"), "{list}");
+    let status = project.ok(&["status"]);
+    assert!(
+        status.starts_with("author ") && status.ends_with("running"),
+        "{status}"
+    );
+    assert_eq!(
+        project.ok(&[
+            "exec",
+            "--author",
+            "--",
+            "sh",
+            "-c",
+            "ls -d ~/build.* | wc -l"
+        ]),
+        "0"
+    );
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn module_build_builds() {
+    let project = Project::new("mb", "[build]\nperl = '5.44.0'");
+    write_module(&project, "1.00");
+    let build_pl = "use Module::Build;
+        Module::Build->new(module_name => 'Foo', license => 'perl', dist_author => 'x',
+            dist_abstract => 'x')
+            ->create_build_script;";
+    std::fs::write(project.0.join("Build.PL"), build_pl).unwrap();
+    let (name, list) = build(&project);
+    assert_eq!(name, "Foo-1.00.tar.gz");
+    assert!(list.contains("Foo-1.00/META.json\n"), "{list}");
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn dist_zilla_builds_with_a_plugin_that_is_not_in_the_image() {
+    let project = Project::new("dzil", "[build]\nperl = '5.44.0'");
+    write_module(&project, "1.00");
+    let ini = "name = Foo\nversion = 1.00\nauthor = x\nlicense = Perl_5
+copyright_holder = x\n[@Basic]\n[OnlyCorePrereqs]\n";
+    std::fs::write(project.0.join("dist.ini"), ini).unwrap();
+    let (name, list) = build(&project);
+    assert_eq!(name, "Foo-1.00.tar.gz");
+    assert!(list.contains("Foo-1.00/Makefile.PL\n"), "{list}");
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn a_failed_build_can_be_investigated() {
+    let project = Project::new(
+        "fail",
+        "[build]\nperl = '5.44.0'\n[hooks]\npre_build = [['false']]",
+    );
+    std::fs::write(project.0.join("Makefile.PL"), MAKEFILE_PL).unwrap();
+    let err = project.fails(&["build"]);
+    assert!(err.contains("pre_build hook [\"false\"] failed"), "{err}");
+    let dir = err.split("see ").nth(1).unwrap().split(' ').next().unwrap();
+    project.ok(&[
+        "exec",
+        "--author",
+        "--",
+        "test",
+        "-f",
+        &format!("{dir}/src/Makefile.PL"),
+    ]);
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(["-c", "user.name=x", "-c", "user.email=x@example.com"])
+        .args([
+            "-c",
+            "protocol.file.allow=always",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn archives_are_told_apart_by_purpose_and_not_by_date() {
+    let project = Project::new("dates", "[build]\nperl = '5.44.0'");
+    write_module(&project, "1.00");
+    std::fs::write(project.0.join("Makefile.PL"), MAKEFILE_PL).unwrap();
+    std::fs::create_dir_all(project.0.join("corpus")).unwrap();
+    std::fs::create_dir_all(project.0.join("Foo-0.98/lib")).unwrap();
+    std::fs::write(project.0.join("Foo-0.98/lib/Foo.pm"), "stale").unwrap();
+    let future = std::time::SystemTime::now() + std::time::Duration::from_secs(86400 * 365);
+    for name in [
+        "Foo-0.99.tar.gz",
+        "Foo-1.00.tar.gz",
+        "Bar-1.00.tar.gz",
+        "corpus/Foo-0.01.tar.gz",
+        "corpus/Bar-0.01.tar.gz",
+    ] {
+        let file = std::fs::File::create(project.0.join(name)).unwrap();
+        file.set_modified(future).unwrap();
+    }
+    git(&project.0, &["init", "-q"]);
+    git(&project.0, &["add", "corpus/Foo-0.01.tar.gz"]);
+
+    let (name, list) = build(&project);
+    assert_eq!(name, "Foo-1.00.tar.gz");
+    let mut archives: Vec<_> = list.lines().filter(|l| l.ends_with(".gz")).collect();
+    archives.sort();
+    assert_eq!(
+        archives,
+        [
+            "Foo-1.00/Bar-1.00.tar.gz",
+            "Foo-1.00/corpus/Bar-0.01.tar.gz",
+            "Foo-1.00/corpus/Foo-0.01.tar.gz",
+        ]
+    );
+    assert!(!list.contains("Foo-0.98"), "{list}");
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn hooks_and_shells_install_modules_where_dist_zilla_finds_them() {
+    let project = Project::new(
+        "dzil-hook",
+        "[build]\nperl = '5.44.0'
+[hooks]\npre_build = [['upt', 'cpan', 'install', '--no-test', 'Convert::Base32']]",
+    );
+    write_module(&project, "1.00");
+    std::fs::create_dir_all(project.0.join("inc")).unwrap();
+    let plugin = "package inc::Needy;\nuse Moose;\nuse Convert::Base32;
+with 'Dist::Zilla::Role::BeforeBuild';\nsub before_build { }\n1;\n";
+    std::fs::write(project.0.join("inc/Needy.pm"), plugin).unwrap();
+    let ini = "name = Foo\nversion = 1.00\nauthor = x\nlicense = Perl_5
+copyright_holder = x\n[@Basic]\n[=inc::Needy]\n";
+    std::fs::write(project.0.join("dist.ini"), ini).unwrap();
+    std::fs::write(project.0.join("Foo-0.99.tar.gz"), "stale").unwrap();
+    let (_, list) = build(&project);
+    assert!(!list.contains(".tar.gz"), "{list}");
+
+    let load = [
+        "exec",
+        "--author",
+        "--",
+        "perl",
+        "-MDist::Zilla",
+        "-MConvert::Base32",
+        "-e1",
+    ];
+    project.ok(&load);
+}
+
+/// Build in a checkout whose `.git` is a file, with a hook that needs Git.
+fn build_with_git(checkout: &Path) {
+    let project = Project(checkout.to_path_buf());
+    assert!(checkout.join(".git").is_file());
+    project.configure(
+        "[build]\nperl = '5.44.0'\n[hooks]
+pre_build = [{ shell = 'sh', script = 'set -e; git status; git log -1 --format=%s > lib/subject; git branch --show-current >> lib/subject' }]",
+    );
+    let (_, list) = build(&project);
+    assert!(list.contains("lib/subject\n"), "{list}");
+    let archive = project.0.join("out/Foo-1.00.tar.gz");
+    let out = Command::new("tar")
+        .args(["xzOf", archive.to_str().unwrap(), "Foo-1.00/lib/subject"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "second\nside\n");
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn git_works_in_linked_worktrees_and_submodules() {
+    let main = Project::new("git", "");
+    write_module(&main, "1.00");
+    std::fs::write(main.0.join("Makefile.PL"), MAKEFILE_PL).unwrap();
+    git(&main.0, &["init", "-q", "-b", "main"]);
+    git(&main.0, &["add", "."]);
+    git(&main.0, &["commit", "-qm", "first"]);
+
+    let outer = Project::new("git-outer", "");
+    let worktree = outer.0.join("worktree");
+    git(
+        &main.0,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "side",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    git(
+        &worktree,
+        &["commit", "-q", "--allow-empty", "-m", "second"],
+    );
+    git(&outer.0, &["init", "-q"]);
+    let source = main.0.to_str().unwrap();
+    git(
+        &outer.0,
+        &["submodule", "add", "-q", "-b", "side", source, "submodule"],
+    );
+
+    build_with_git(&worktree);
+    build_with_git(&outer.0.join("submodule"));
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn archives_listed_in_manifest_are_kept() {
+    let project = Project::new("manifest", "[build]\nperl = '5.44.0'");
+    write_module(&project, "1.00");
+    std::fs::write(project.0.join("Makefile.PL"), MAKEFILE_PL).unwrap();
+    std::fs::create_dir_all(project.0.join("test data")).unwrap();
+    for name in [
+        "test data/Foo-0.99.tar.gz",
+        "Foo-0.98.tar.gz",
+        "Foo-0.97.tar.gz",
+    ] {
+        std::fs::write(project.0.join(name), "fixture").unwrap();
+    }
+    // Not a Git repository, so only MANIFEST says what is intended.
+    let manifest = "MANIFEST\nMakefile.PL\nlib/Foo.pm
+'test data/Foo-0.99.tar.gz'\tquoted, with a comment\nFoo-0.98.tar.gz  plain\n";
+    std::fs::write(project.0.join("MANIFEST"), manifest).unwrap();
+
+    let out = project.run_in(&project.0, &["build", "--output", "out"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let pruned: Vec<_> = stderr
+        .lines()
+        .filter(|l| l.contains("leaving out"))
+        .collect();
+    assert_eq!(
+        pruned,
+        ["upt-cip2: leaving out an earlier build: Foo-0.97.tar.gz"]
+    );
+
+    let list = build(&project).1;
+    for file in ["test data/Foo-0.99.tar.gz", "Foo-0.98.tar.gz"] {
+        assert!(list.contains(&format!("Foo-1.00/{file}\n")), "{list}");
+    }
+}

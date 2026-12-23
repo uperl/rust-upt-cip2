@@ -6,9 +6,9 @@ the successor to [CIP](https://github.com/uperl/cip). See
 [docs/DESIGN.md](docs/DESIGN.md) for the full design.
 
 > **Status:** early development. CIP2 can read, validate and expand a project's
-> configuration, and run commands and shells in a container for each target. It
-> does not build or test distributions yet: `build`, `install_dependencies`,
-> `cpan` and hooks are validated but not acted on.
+> configuration, build the distribution archive, and run commands and shells in a
+> container for each target. It does not test distributions yet:
+> `install_dependencies`, `cpan` and `post_test` are validated but not acted on.
 
 The executable is `upt-cip2`; with [UPT](https://github.com/uperl/upt) installed
 it is also available as `upt cip2`.
@@ -19,7 +19,8 @@ it is also available as `upt cip2`.
 |---------|-------------|
 | `upt cip2 check` | Validate the project configuration |
 | `upt cip2 matrix [--json]` | List every configured test target |
-| `upt cip2 show [--profile NAME \| --perl VERSION] [--json]` | Show one test target, fully resolved |
+| `upt cip2 show [TARGET] [--json]` | Show one test target, fully resolved |
+| `upt cip2 build [--output DIR] [--json]` | Build the distribution archive |
 | `upt cip2 exec [TARGET] -- COMMAND...` | Run a command in a target's environment |
 | `upt cip2 shell [TARGET] [--shell NAME]` | Open an interactive shell, `bash` by default |
 | `upt cip2 bash [TARGET]`, `zsh [TARGET]` | Open that shell |
@@ -27,7 +28,8 @@ it is also available as `upt cip2`.
 | `upt cip2 stop [TARGET]` | Discard one environment |
 | `upt cip2 stop-all` | Discard all of this project's environments |
 
-`TARGET` is `--profile NAME` or `--perl VERSION`.
+`TARGET` is `--profile NAME`, `--perl VERSION`, or `--author` for the environment
+that `build` uses.
 
 `--config FILE` names a configuration file. Without it, CIP2 uses the nearest
 `cip2.toml` at or above the current directory, looking no higher than the root of
@@ -57,12 +59,45 @@ work in it, with the target's `env`, and that the Perl is exactly what the targe
 asks for.
 
 [UPT](https://github.com/uperl/rust-upt) is installed in every container, set up
-to install modules for the target's Perl. The first use of each architecture
+to install modules for the target's Perl or, in the authoring environment of a
+Dist::Zilla project, for Dist::Zilla. The first use of each architecture
 compiles it, which takes a few minutes; Docker caches the result.
 
 Commands run as the container's `cip` user, whose user ID is 1000. If yours
 differs, they may not be able to write to the project. `i686` containers run
 without Docker's seccomp filter, which would block their networking.
+
+## Building
+
+`upt cip2 build` builds the distribution's `.tar.gz` archive in the authoring
+environment, a container with the Perl set by `build.perl`. It puts the archive in
+the current directory, or in `DIR`, replacing any archive of the same name, and
+prints its path; `--json` prints the path and SHA-256 checksum.
+
+The build runs in a fresh copy of the project, so it always reflects the current
+files and never changes them. That includes files that Dist::Zilla plugins copy
+back to the project, such as `README.md`: use `dzil build` to update those.
+
+Earlier builds of the same distribution, such as `Foo-1.00.tar.gz` or a
+`Foo-1.00` directory, are left out of the copy and reported, unless Git tracks
+them or `MANIFEST` lists them. Git works in the copy, including for a linked
+worktree or a submodule.
+
+* `dist-zilla` installs missing author dependencies, and those of an `alienfile`,
+  then runs `dzil build`.
+* `module-build` and `makemaker` build the `dist` target, first creating a
+  `MANIFEST` if there is none.
+
+`hooks.pre_build` commands run in the copy, after author dependencies are
+installed, with the same modules available as the build. They are also the place to install anything else the build needs:
+
+```toml
+[hooks]
+pre_build = [["upt", "cpan", "install", "File::ShareDir::Install"]]
+```
+
+If a build fails, its directory is kept, and the error says where to find it with
+`upt cip2 shell --author`.
 
 ## Configuration
 
@@ -94,8 +129,8 @@ post_test = [{ shell = "bash", script = "ls blib | wc -l" }]
 ```
 
 * Each `matrix.perl` entry is a target named `perl-VERSION`; each profile is a
-  target with the profile's name, which cannot start with `perl-`. Profiles do
-  not multiply the matrix.
+  target with the profile's name, which cannot be `author` or start
+  with `perl-`. Profiles do not multiply the matrix.
 * `build.type` is detected from `dist.ini`, `Build.PL` or `Makefile.PL`, in that
   order, when omitted. `build.perl` defaults to the latest stable series.
 * `arch` is one of `x86_64`, `i686`, `aarch64`, `armv7`, `ppc64le`, `riscv64` or
@@ -104,8 +139,8 @@ post_test = [{ shell = "bash", script = "ls blib | wc -l" }]
 * `env` cannot set `HOME`, `PATH`, `PERL5LIB`, `PERL_MB_OPT`, `PERL_MM_OPT` or
   `XDG_CONFIG_HOME`, which CIP2 uses to provide Perl, its modules and UPT.
 * A hook is an array of arguments, run without a shell, or a table naming the
-  shell to use. `hooks.post_test` applies to every target and comes before the
-  profile's own `post_test`.
+  shell to use, which must accept a script with `-c`. `hooks.post_test` applies
+  to every target and comes before the profile's own `post_test`.
 * Unknown settings are errors, except under `[author]`, which belongs to the
   author tooling.
 

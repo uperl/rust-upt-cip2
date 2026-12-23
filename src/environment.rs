@@ -73,7 +73,7 @@ fn find(root: &str, id: &str) -> Result<Option<Container>> {
 }
 
 /// The running container for a target, created or restarted as needed.
-fn ensure(root: &Path, target: &Target) -> Result<String> {
+pub fn ensure(root: &Path, target: &Target) -> Result<String> {
     let root = root_str(root)?;
     let spec = Spec::new(root, target)?;
     let digest = spec.digest();
