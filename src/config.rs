@@ -168,6 +168,16 @@ pub struct ShellHook {
     pub script: String,
 }
 
+impl Hook {
+    /// The command that runs the hook.
+    pub fn argv(&self) -> Vec<&str> {
+        match self {
+            Hook::Command(argv) => argv.iter().map(String::as_str).collect(),
+            Hook::Shell(hook) => vec![&hook.shell, "-c", &hook.script],
+        }
+    }
+}
+
 impl fmt::Display for Hook {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

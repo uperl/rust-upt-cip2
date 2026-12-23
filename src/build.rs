@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::config::{BuildType, Hook};
+use crate::config::BuildType;
 use crate::project::Project;
 use crate::{docker, environment, git};
 
@@ -132,6 +132,16 @@ pub struct Archive {
     pub sha256: String,
 }
 
+impl Archive {
+    /// An archive that has already been built.
+    pub fn open(path: &Path) -> Result<Self> {
+        Ok(Archive {
+            sha256: sha256(path)?,
+            path: path.to_path_buf(),
+        })
+    }
+}
+
 /// Build the project's archive and put it in the directory `output`, replacing
 /// any archive of the same name.
 pub fn build(project: &Project, output: &Path) -> Result<Archive> {
@@ -168,11 +178,8 @@ fn build_in(project: &Project, kind: BuildType, container: &str, dir: &str) -> R
     }
     for hook in &project.config.hooks.pre_build {
         eprintln!("upt-cip2: running pre_build hook {hook}");
-        let command = match hook {
-            Hook::Command(argv) => argv.iter().map(String::as_str).collect(),
-            Hook::Shell(hook) => vec![hook.shell.as_str(), "-c", &hook.script],
-        };
-        run(container, &src, &command).with_context(|| format!("pre_build hook {hook} failed"))?;
+        run(container, &src, &hook.argv())
+            .with_context(|| format!("pre_build hook {hook} failed"))?;
     }
 
     let list = || docker::capture(&["exec", "--workdir", &src, container, "sh", "-c", LIST]);

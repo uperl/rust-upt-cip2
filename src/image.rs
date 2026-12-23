@@ -145,26 +145,24 @@ COPY --from=upt /upt/bin/upt /usr/local/bin/upt
         // Modules are installed for whatever the container is for. With
         // Dist::Zilla, that is Dist::Zilla itself, so that its plugins, hooks
         // and interactive installs all see the same modules.
-        let (local_lib, path, perl5lib, lib) = if self.dist_zilla {
-            (
-                "/home/cip/dzil",
-                format!("{DIST_ZILLA}/bin:"),
-                format!(":{DIST_ZILLA}/lib/perl5"),
-                format!("\"{DIST_ZILLA}/lib/perl5\""),
-            )
+        let (local_lib, bin) = if self.dist_zilla {
+            ("/home/cip/dzil", format!("{DIST_ZILLA}/bin:"))
         } else {
-            (
-                "/home/cip/perl5",
-                String::new(),
-                String::new(),
-                String::new(),
-            )
+            ("/home/cip/perl5", String::new())
         };
+        // UPT runs Perl with only the directories in its own configuration, so
+        // that has to list all of these, including where it installs.
+        let mut lib = vec![format!("{local_lib}/lib/perl5")];
+        if self.dist_zilla {
+            lib.push(format!("{DIST_ZILLA}/lib/perl5"));
+        }
+        let perl5lib = lib.join(":");
+        let lib = serde_json::json!(lib);
         // Every variable set here is in `target::PROVISIONED_ENV`.
         text += &format!(
             r#"USER cip
-RUN mkdir -p {local_lib} ~/.config/upt && printf '%s\n' '[perl]' 'default = "target"' '[perl.target]' 'install-base = "{local_lib}"' 'lib = [{lib}]' > ~/.config/upt/config.toml
-ENV PATH={local_lib}/bin:{path}$PATH PERL5LIB={local_lib}/lib/perl5{perl5lib} PERL_MM_OPT=INSTALL_BASE={local_lib} PERL_MB_OPT="--install_base {local_lib}"
+RUN mkdir -p {local_lib} ~/.config/upt && printf '%s\n' '[perl]' 'default = "target"' '[perl.target]' 'install-base = "{local_lib}"' 'lib = {lib}' > ~/.config/upt/config.toml
+ENV PATH={local_lib}/bin:{bin}$PATH PERL5LIB={perl5lib} PERL_MM_OPT=INSTALL_BASE={local_lib} PERL_MB_OPT="--install_base {local_lib}"
 "#
         );
         text

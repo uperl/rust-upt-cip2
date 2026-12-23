@@ -102,12 +102,6 @@ pub fn ensure(root: &Path, target: &Target) -> Result<String> {
         .prepare()
         .and_then(|image| spec.recipe.check(&image, &spec.options).map(|()| image))
         .with_context(|| format!("preparing the environment for '{}'", target.id))?;
-    if !target.cpan.is_empty() {
-        eprintln!(
-            "upt-cip2: note: `cpan` modules are not installed automatically yet: {}",
-            target.cpan.join(" ")
-        );
-    }
     let mut args = vec!["create".to_string()];
     // The name is unique to the project and target, so that two concurrent
     // commands cannot both create the environment.
