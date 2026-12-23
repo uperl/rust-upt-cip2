@@ -9,61 +9,79 @@ use crate::config::{BuildType, Config};
 
 pub const CONFIG_FILE: &str = "cip2.toml";
 
-pub struct Project {
+/// Where a project is, before its configuration has been read.
+pub struct Location {
     pub root: PathBuf,
     /// `None` when the project has no `cip2.toml` and defaults apply.
+    pub config_path: Option<PathBuf>,
+}
+
+pub struct Project {
+    pub root: PathBuf,
     pub config_path: Option<PathBuf>,
     pub config: Config,
 }
 
-impl Project {
-    /// Load the configuration at `config`, or else the nearest `cip2.toml` at
-    /// or above the current directory.
-    pub fn open(config: Option<&Path>) -> Result<Self> {
+impl Location {
+    /// The project configured at `config`, or else by the nearest `cip2.toml`
+    /// at or above the current directory.
+    pub fn find(config: Option<&Path>) -> Result<Self> {
         let cwd = std::env::current_dir().context("reading the current directory")?;
         if let Some(path) = config {
             let path = cwd.join(path);
-            let root = path.parent().unwrap_or(&cwd).to_path_buf();
-            return Self::with_config(root, path);
+            // Resolved, so that a project is the same one however it is reached.
+            let root = path
+                .parent()
+                .unwrap_or(&cwd)
+                .canonicalize()
+                .with_context(|| format!("reading {}", path.display()))?;
+            return Ok(Location {
+                root,
+                config_path: Some(path),
+            });
         }
 
+        let mut root = cwd.as_path();
         for dir in cwd.ancestors() {
             let path = dir.join(CONFIG_FILE);
             if exists(&path)? {
-                return Self::with_config(dir.to_path_buf(), path);
+                return Ok(Location {
+                    root: dir.to_path_buf(),
+                    config_path: Some(path),
+                });
             }
             // A repository boundary is the project root: a cip2.toml above it
             // belongs to something else.
             if exists(&dir.join(".git"))? {
-                return Self::without_config(dir);
+                root = dir;
+                break;
             }
         }
-        Self::without_config(&cwd)
-    }
-
-    fn with_config(root: PathBuf, path: PathBuf) -> Result<Self> {
-        Ok(Project {
-            root,
-            config: Config::load(&path)?,
-            config_path: Some(path),
-        })
-    }
-
-    fn without_config(root: &Path) -> Result<Self> {
-        if BuildType::detect(root).is_none() {
-            bail!(
-                "no {CONFIG_FILE} found, and {} does not look like a Perl distribution \
-                 (no dist.ini, Build.PL or Makefile.PL)",
-                root.display()
-            );
-        }
-        Ok(Project {
+        Ok(Location {
             root: root.to_path_buf(),
             config_path: None,
-            config: Config::default(),
         })
     }
 
+    pub fn load(self) -> Result<Project> {
+        let config = match &self.config_path {
+            Some(path) => Config::load(path)?,
+            None if BuildType::detect(&self.root).is_none() => bail!(
+                "no {CONFIG_FILE} found, and {} does not look like a Perl distribution \
+                 (no dist.ini, Build.PL or Makefile.PL)",
+                self.root.display()
+            ),
+            None => Config::default(),
+        };
+        Ok(Project {
+            root: self.root,
+            config_path: self.config_path,
+            config,
+        })
+    }
+}
+
+impl Project {
     pub fn build_type(&self) -> Result<BuildType> {
         self.config
             .build

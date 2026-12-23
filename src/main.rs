@@ -10,12 +10,15 @@ use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 
 mod config;
+mod docker;
+mod environment;
+mod image;
 mod perl;
 mod project;
 mod target;
 
 use perl::Selector;
-use project::Project;
+use project::{Location, Project};
 use target::Target;
 
 /// Develop and test Perl distributions across Perl versions and configurations
@@ -48,6 +51,40 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Run a command in a target's environment
+    Exec {
+        #[command(flatten)]
+        selection: Selection,
+        #[arg(required = true, last = true, value_name = "COMMAND")]
+        command: Vec<String>,
+    },
+    /// Open an interactive shell in a target's environment
+    Shell {
+        #[command(flatten)]
+        selection: Selection,
+        /// The shell to run
+        #[arg(long, default_value = "bash")]
+        shell: String,
+    },
+    /// Same as `shell --shell bash`
+    Bash {
+        #[command(flatten)]
+        selection: Selection,
+    },
+    /// Same as `shell --shell zsh`
+    Zsh {
+        #[command(flatten)]
+        selection: Selection,
+    },
+    /// List this project's environments
+    Status,
+    /// Discard a target's environment
+    Stop {
+        #[command(flatten)]
+        selection: Selection,
+    },
+    /// Discard all of this project's environments
+    StopAll,
 }
 
 #[derive(Args)]
@@ -62,6 +99,12 @@ struct Selection {
 }
 
 impl Selection {
+    /// The identity of the selected target, whether or not it is configured.
+    fn id(&self) -> Option<String> {
+        let perl = self.perl.map(target::perl_id);
+        self.profile.clone().or(perl)
+    }
+
     /// The selected target. With no selection, a project's only target is
     /// used; there is no default among several.
     fn select(&self, project: &Project) -> Result<Target> {
@@ -102,7 +145,7 @@ impl Selection {
 fn main() -> ExitCode {
     // clap exits by itself for --help, --version and usage errors (status 2).
     match run(Cli::parse()) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(status) => ExitCode::from(status),
         Err(err) => {
             eprintln!("upt-cip2: {err:#}");
             ExitCode::FAILURE
@@ -110,8 +153,26 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Result<()> {
-    let project = Project::open(cli.config.as_deref())?;
+fn run(cli: Cli) -> Result<u8> {
+    let location = Location::find(cli.config.as_deref())?;
+    // These work without a valid configuration, so that a broken one does not
+    // stop environments from being cleaned up.
+    match &cli.command {
+        Command::Stop { selection } => {
+            environment::stop(&location.root, selection.id().as_deref())?;
+            return Ok(0);
+        }
+        Command::StopAll => {
+            environment::stop_all(&location.root)?;
+            return Ok(0);
+        }
+        _ => {}
+    }
+
+    let project = location.load()?;
+    let shell = |selection: Selection, shell: &str| {
+        environment::shell(&project.root, &selection.select(&project)?, shell)
+    };
     let output = match cli.command {
         Command::Check => check(&project)?,
         Command::Matrix { json } => matrix(&project, json)?,
@@ -123,12 +184,45 @@ fn run(cli: Cli) -> Result<()> {
                 describe(&target)?
             }
         }
+        Command::Exec { selection, command } => {
+            return environment::exec(&project.root, &selection.select(&project)?, &command);
+        }
+        Command::Shell {
+            selection,
+            shell: name,
+        } => return shell(selection, &name),
+        Command::Bash { selection } => return shell(selection, "bash"),
+        Command::Zsh { selection } => return shell(selection, "zsh"),
+        Command::Status => status(&project)?,
+        Command::Stop { .. } | Command::StopAll => unreachable!("handled above"),
     };
     match std::io::stdout().write_all(output.as_bytes()) {
         // The reader (such as `head`) has seen enough.
-        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-        result => Ok(result?),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(0),
+        result => Ok(result.map(|()| 0)?),
     }
+}
+
+fn status(project: &Project) -> Result<String> {
+    let targets = target::expand(&project.config)?;
+    let all = environment::status(&project.root, |id| {
+        // An environment made with --perl need not be in the matrix.
+        let configured = targets.iter().find(|target| target.id == id).cloned();
+        configured.or_else(|| {
+            let perl = id.strip_prefix("perl-")?.parse().ok()?;
+            target::for_perl(&project.config, perl).ok()
+        })
+    })?;
+    let width = all.iter().map(|s| s.target.len()).max().unwrap_or(0);
+    let mut out = String::new();
+    for env in &all {
+        writeln!(
+            out,
+            "{:width$}  perl {:8} upt {:8} {}",
+            env.target, env.perl, env.upt, env.state
+        )?;
+    }
+    Ok(out)
 }
 
 fn check(project: &Project) -> Result<String> {

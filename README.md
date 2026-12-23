@@ -6,7 +6,9 @@ the successor to [CIP](https://github.com/uperl/cip). See
 [docs/DESIGN.md](docs/DESIGN.md) for the full design.
 
 > **Status:** early development. CIP2 can read, validate and expand a project's
-> configuration. It cannot build or test anything yet.
+> configuration, and run commands and shells in a container for each target. It
+> does not build or test distributions yet: `build`, `install_dependencies`,
+> `cpan` and hooks are validated but not acted on.
 
 The executable is `upt-cip2`; with [UPT](https://github.com/uperl/upt) installed
 it is also available as `upt cip2`.
@@ -18,18 +20,49 @@ it is also available as `upt cip2`.
 | `upt cip2 check` | Validate the project configuration |
 | `upt cip2 matrix [--json]` | List every configured test target |
 | `upt cip2 show [--profile NAME \| --perl VERSION] [--json]` | Show one test target, fully resolved |
+| `upt cip2 exec [TARGET] -- COMMAND...` | Run a command in a target's environment |
+| `upt cip2 shell [TARGET] [--shell NAME]` | Open an interactive shell, `bash` by default |
+| `upt cip2 bash [TARGET]`, `zsh [TARGET]` | Open that shell |
+| `upt cip2 status` | List this project's environments |
+| `upt cip2 stop [TARGET]` | Discard one environment |
+| `upt cip2 stop-all` | Discard all of this project's environments |
+
+`TARGET` is `--profile NAME` or `--perl VERSION`.
 
 `--config FILE` names a configuration file. Without it, CIP2 uses the nearest
 `cip2.toml` at or above the current directory, looking no higher than the root of
 the repository.
 
-`show --perl` accepts any Perl, whether or not it is in the matrix. With neither
-`--profile` nor `--perl`, a project's only target is selected; if there are
-several, that is an error.
+`--perl` accepts any Perl, whether or not it is in the matrix. With neither
+`--profile` nor `--perl`, a project's only target is selected (for `stop`, its
+only environment); if there are several, that is an error.
 
-Exit status is 0 on success, 1 on failure and 2 for a command line error.
+Exit status is 0 on success, 1 on failure and 2 for a command line error. `exec`
+and the shells exit with the status of what they ran.
 `matrix` fails if no targets are configured, so that CI cannot pass by testing
 nothing.
+
+## Environments
+
+Each target of each project has its own Docker container, created on first use.
+It persists, with anything installed in it, until `stop` or `stop-all`. The
+project is mounted at `/work`, and commands run in the directory matching the
+current one. If the configuration changes, CIP2 refuses to use the old
+container until it is discarded with `stop`.
+
+Perls come from the [`plicease/ciperl`](https://hub.docker.com/r/plicease/ciperl)
+images, on `x86_64` and `i686`, with at most one of the special build options (on
+`i686`, only `debug`). Before creating a container, CIP2 checks that Perl and UPT
+work in it, with the target's `env`, and that the Perl is exactly what the target
+asks for.
+
+[UPT](https://github.com/uperl/rust-upt) is installed in every container, set up
+to install modules for the target's Perl. The first use of each architecture
+compiles it, which takes a few minutes; Docker caches the result.
+
+Commands run as the container's `cip` user, whose user ID is 1000. If yours
+differs, they may not be able to write to the project. `i686` containers run
+without Docker's seccomp filter, which would block their networking.
 
 ## Configuration
 
@@ -68,6 +101,8 @@ post_test = [{ shell = "bash", script = "ls blib | wc -l" }]
 * `arch` is one of `x86_64`, `i686`, `aarch64`, `armv7`, `ppc64le`, `riscv64` or
   `s390x`. When omitted, it is the native architecture of wherever the target
   runs.
+* `env` cannot set `HOME`, `PATH`, `PERL5LIB`, `PERL_MB_OPT`, `PERL_MM_OPT` or
+  `XDG_CONFIG_HOME`, which CIP2 uses to provide Perl, its modules and UPT.
 * A hook is an array of arguments, run without a shell, or a table naming the
   shell to use. `hooks.post_test` applies to every target and comes before the
   profile's own `post_test`.
@@ -80,3 +115,12 @@ A version is a quoted string: either an exact release (`"5.40.2"`), used as
 given, or a series (`"5.40"`), which means the newest release of that series known
 to the installed version of CIP2. The list is compiled in, so resolving a version
 needs no network. For a series CIP2 does not know, give an exact release.
+
+## Development
+
+`cargo test` runs the tests that need nothing but Rust. The tests that create
+containers need Docker and network access:
+
+```sh
+cargo test --test docker -- --ignored
+```

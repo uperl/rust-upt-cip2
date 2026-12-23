@@ -15,6 +15,18 @@ const QUADMATH_MINOR: u32 = 22;
 /// plain Perl can be requested, so checking only the matrix is not enough.
 const PERL_ID_PREFIX: &str = "perl-";
 
+/// Variables that CIP2 sets to provide the target's Perl, its modules and UPT.
+/// A project cannot override them. Others, such as `PERL5OPT`, are the
+/// project's to use, provided that Perl and UPT still work.
+const PROVISIONED_ENV: &[&str] = &[
+    "HOME",
+    "PATH",
+    "PERL5LIB",
+    "PERL_MB_OPT",
+    "PERL_MM_OPT",
+    "XDG_CONFIG_HOME",
+];
+
 /// One fully resolved test target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Target {
@@ -41,6 +53,16 @@ pub struct PerlTarget {
     pub debug: bool,
     pub longdouble: bool,
     pub quadmath: bool,
+}
+
+impl Target {
+    /// The command line option that selects this target.
+    pub fn option(&self) -> String {
+        match &self.profile {
+            Some(name) => format!("--profile {name}"),
+            None => format!("--perl {}", self.perl.selector),
+        }
+    }
 }
 
 impl PerlTarget {
@@ -94,6 +116,11 @@ pub fn expand(config: &Config) -> Result<Vec<Target>> {
     }
 }
 
+/// The identity of the target for a plain Perl.
+pub fn perl_id(perl: Selector) -> String {
+    format!("{PERL_ID_PREFIX}{perl}")
+}
+
 /// The target for a plain Perl, whether or not it is in the matrix.
 pub fn for_perl(config: &Config, perl: Selector) -> Result<Target, Vec<String>> {
     let profile = Profile {
@@ -108,7 +135,7 @@ pub fn for_perl(config: &Config, perl: Selector) -> Result<Target, Vec<String>> 
         cpan: Vec::new(),
         post_test: Vec::new(),
     };
-    let mut target = resolve(config, format!("{PERL_ID_PREFIX}{perl}"), &profile)?;
+    let mut target = resolve(config, perl_id(perl), &profile)?;
     target.profile = None;
     Ok(target)
 }
@@ -147,6 +174,11 @@ fn resolve(config: &Config, id: String, profile: &Profile) -> Result<Target, Vec
     for (name, value) in &profile.env {
         if name.is_empty() || name.contains(['=', '\0']) {
             problems.push(format!("invalid environment variable name {name:?}"));
+        }
+        if PROVISIONED_ENV.contains(&name.as_str()) {
+            problems.push(format!(
+                "env.{name} is set by CIP2 to provide Perl and UPT, and cannot be overridden"
+            ));
         }
         if value.contains('\0') {
             problems.push(format!("the value of env.{name} contains a NUL character"));
@@ -261,6 +293,15 @@ mod tests {
         let err = error("[profile.\"perl-5.40\"]\nperl = \"5.40\"\nthreads = true");
         assert!(err.contains("profile 'perl-5.40'"), "{err}");
         assert!(err.contains("reserved"), "{err}");
+    }
+
+    #[test]
+    fn provisioned_variables_cannot_be_overridden() {
+        for name in PROVISIONED_ENV {
+            let err = error(&format!("[profile.x]\nperl = '5.40'\nenv.{name} = '/x'"));
+            assert!(err.contains(&format!("env.{name} is set by CIP2")), "{err}");
+        }
+        expand_str("[profile.x]\nperl = '5.40'\nenv.PERL5OPT = '-w'").unwrap();
     }
 
     #[test]
