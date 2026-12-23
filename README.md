@@ -59,7 +59,8 @@ work in it, with the target's `env`, and that the Perl is exactly what the targe
 asks for.
 
 [UPT](https://github.com/uperl/rust-upt) is installed in every container, set up
-to install modules for the target's Perl. The first use of each architecture
+to install modules for the target's Perl or, in the authoring environment of a
+Dist::Zilla project, for Dist::Zilla. The first use of each architecture
 compiles it, which takes a few minutes; Docker caches the result.
 
 Commands run as the container's `cip` user, whose user ID is 1000. If yours
@@ -77,13 +78,18 @@ The build runs in a fresh copy of the project, so it always reflects the current
 files and never changes them. That includes files that Dist::Zilla plugins copy
 back to the project, such as `README.md`: use `dzil build` to update those.
 
+Earlier builds of the same distribution, such as `Foo-1.00.tar.gz` or a
+`Foo-1.00` directory, are left out of the copy and reported, unless Git tracks
+them or `MANIFEST` lists them. Git works in the copy, including for a linked
+worktree or a submodule.
+
 * `dist-zilla` installs missing author dependencies, and those of an `alienfile`,
   then runs `dzil build`.
 * `module-build` and `makemaker` build the `dist` target, first creating a
   `MANIFEST` if there is none.
 
 `hooks.pre_build` commands run in the copy, after author dependencies are
-installed. They are also the place to install anything else the build needs:
+installed, with the same modules available as the build. They are also the place to install anything else the build needs:
 
 ```toml
 [hooks]

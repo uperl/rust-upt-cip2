@@ -153,6 +153,16 @@ pub fn copy_out(container: &str, from: &str, to: &Path) -> Result<()> {
     .map(drop)
 }
 
+/// Copy the contents of a directory into an existing one in a container.
+pub fn copy_in(container: &str, from: &Path, to: &str) -> Result<()> {
+    capture(&[
+        OsStr::new("cp"),
+        from.join(".").as_os_str(),
+        OsStr::new(&format!("{container}:{to}")),
+    ])
+    .map(drop)
+}
+
 /// Run docker attached to our own stdin, stdout and stderr, and return its
 /// exit status. On Unix this replaces the process, and returns only on error.
 pub fn attach<S: AsRef<OsStr>>(args: &[S]) -> Result<u8> {

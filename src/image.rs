@@ -16,8 +16,8 @@ use crate::target::{PerlTarget, Target};
 /// The UPT release installed in every container.
 pub const UPT_VERSION: &str = "0.1.5";
 
-/// Where the container user's CPAN modules are installed.
-const LOCAL_LIB: &str = "/home/cip/perl5";
+/// Where the image keeps Dist::Zilla, apart from the target's modules.
+const DIST_ZILLA: &str = "/opt/dzil";
 
 /// Prints the build configuration of the Perl that runs it, in the form of
 /// [`Recipe::expected`].
@@ -36,6 +36,7 @@ pub struct Recipe {
     /// What [`PROBE`] must print.
     expected: String,
     packages: Vec<String>,
+    dist_zilla: bool,
 }
 
 impl Recipe {
@@ -54,6 +55,7 @@ impl Recipe {
             base: format!("plicease/ciperl:{}", ciperl_tag(&target.perl, arch)?),
             expected: expected(&target.perl, arch),
             packages: target.packages.clone(),
+            dist_zilla: target.dist_zilla,
         })
     }
 
@@ -140,11 +142,29 @@ COPY --from=upt /upt/bin/upt /usr/local/bin/upt
             text += "RUN [\"apt-get\", \"update\"]\n";
             text += &format!("RUN {}\n", serde_json::json!(install));
         }
+        // Modules are installed for whatever the container is for. With
+        // Dist::Zilla, that is Dist::Zilla itself, so that its plugins, hooks
+        // and interactive installs all see the same modules.
+        let (local_lib, path, perl5lib, lib) = if self.dist_zilla {
+            (
+                "/home/cip/dzil",
+                format!("{DIST_ZILLA}/bin:"),
+                format!(":{DIST_ZILLA}/lib/perl5"),
+                format!("\"{DIST_ZILLA}/lib/perl5\""),
+            )
+        } else {
+            (
+                "/home/cip/perl5",
+                String::new(),
+                String::new(),
+                String::new(),
+            )
+        };
         // Every variable set here is in `target::PROVISIONED_ENV`.
         text += &format!(
             r#"USER cip
-RUN mkdir -p {LOCAL_LIB} ~/.config/upt && printf '%s\n' '[perl]' 'default = "target"' '[perl.target]' 'install-base = "{LOCAL_LIB}"' > ~/.config/upt/config.toml
-ENV PATH={LOCAL_LIB}/bin:$PATH PERL5LIB={LOCAL_LIB}/lib/perl5 PERL_MM_OPT=INSTALL_BASE={LOCAL_LIB} PERL_MB_OPT="--install_base {LOCAL_LIB}"
+RUN mkdir -p {local_lib} ~/.config/upt && printf '%s\n' '[perl]' 'default = "target"' '[perl.target]' 'install-base = "{local_lib}"' 'lib = [{lib}]' > ~/.config/upt/config.toml
+ENV PATH={local_lib}/bin:{path}$PATH PERL5LIB={local_lib}/lib/perl5{perl5lib} PERL_MM_OPT=INSTALL_BASE={local_lib} PERL_MB_OPT="--install_base {local_lib}"
 "#
         );
         text

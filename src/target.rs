@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
 
-use crate::config::{Arch, Config, Hook, Profile};
+use crate::config::{Arch, BuildType, Config, Hook, Profile};
 use crate::perl::{Release, Selector};
 
 /// First stable series whose `Configure` supports quadmath.
@@ -46,6 +46,10 @@ pub struct Target {
     pub packages: Vec<String>,
     pub cpan: Vec<String>,
     pub post_test: Vec<Hook>,
+    /// Whether modules are installed for Dist::Zilla, rather than for a
+    /// distribution being tested.
+    #[serde(skip)]
+    pub dist_zilla: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -132,11 +136,14 @@ pub fn for_perl(config: &Config, perl: Selector) -> Result<Target, Vec<String>> 
 
 /// The environment the distribution is built in. It is not a test target, so
 /// the test settings do not apply to it.
-pub fn author(config: &Config) -> Result<Target, String> {
+pub fn author(config: &Config, kind: BuildType) -> Result<Target, String> {
     let perl = config.build.perl.unwrap_or_else(Selector::latest_stable);
     let mut target = plain(config, AUTHOR_ID.to_string(), perl)
         .map_err(|problems| format!("build.perl: {}", problems.join("; ")))?;
     target.install_dependencies = false;
+    target.dist_zilla = kind == BuildType::DistZilla;
+    // Author tools commonly need Git, and the images do not have it.
+    target.packages.push("git".to_string());
     target.post_test.clear();
     Ok(target)
 }
@@ -245,6 +252,7 @@ fn resolve(config: &Config, id: String, profile: &Profile) -> Result<Target, Vec
         env: profile.env.clone(),
         packages: profile.packages.clone(),
         cpan: profile.cpan.clone(),
+        dist_zilla: false,
         post_test: [&config.hooks.post_test[..], &profile.post_test[..]].concat(),
     })
 }
@@ -321,7 +329,7 @@ mod tests {
     #[test]
     fn the_authoring_environment_ignores_test_settings() {
         let text = "schema = 1\n[build]\nperl = '5.42'\n[hooks]\npost_test = [['x']]";
-        let target = author(&Config::parse(text).unwrap()).unwrap();
+        let target = author(&Config::parse(text).unwrap(), BuildType::Makemaker).unwrap();
         assert_eq!(target.perl.selector.to_string(), "5.42");
         assert_eq!(target.option(), "--author");
         assert!(target.post_test.is_empty() && !target.install_dependencies);

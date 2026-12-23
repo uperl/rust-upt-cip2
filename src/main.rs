@@ -13,6 +13,7 @@ mod build;
 mod config;
 mod docker;
 mod environment;
+mod git;
 mod image;
 mod perl;
 mod project;
@@ -126,7 +127,7 @@ impl Selection {
     fn select(&self, project: &Project) -> Result<Target> {
         let targets = target::expand(&project.config)?;
         if self.author {
-            return target::author(&project.config).map_err(anyhow::Error::msg);
+            return project.author();
         }
         if let Some(perl) = self.perl {
             return target::for_perl(&project.config, perl)
@@ -239,7 +240,7 @@ fn status(project: &Project) -> Result<String> {
     let all = environment::status(&project.root, |id| {
         // An environment made with --perl need not be in the matrix.
         if id == target::AUTHOR_ID {
-            return target::author(&project.config).ok();
+            return project.author().ok();
         }
         let configured = targets.iter().find(|target| target.id == id).cloned();
         configured.or_else(|| {
@@ -262,10 +263,7 @@ fn status(project: &Project) -> Result<String> {
 fn check(project: &Project) -> Result<String> {
     let targets = target::expand(&project.config)?;
     let build_type = project.build_type()?;
-    let release = target::author(&project.config)
-        .map_err(anyhow::Error::msg)?
-        .perl
-        .release;
+    let release = project.author()?.perl.release;
 
     let mut out = String::new();
     match &project.config_path {

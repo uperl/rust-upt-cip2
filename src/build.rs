@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{BuildType, Hook};
 use crate::project::Project;
-use crate::{docker, environment, target};
+use crate::{docker, environment, git};
 
 /// Copies the project and prints the directory that holds the copy.
 const COPY: &str = r#"
@@ -24,31 +24,13 @@ cp -a /work/. "$dir/src"
 echo "$dir"
 "#;
 
-/// Dist::Zilla's own modules are apart from the target's, in the image's
-/// `/opt/dzil`; what a project adds goes in `~/dzil`. Everything runs with the
-/// `perl` on `PATH`, which has been checked, rather than a script's `#!` line.
-const DZIL: &str = r#"
+/// Everything runs with the `perl` on `PATH`, which has been checked, rather
+/// than the one a script's `#!` line names.
+const DIST_ZILLA_DEPENDENCIES: &str = r#"
 set -e
-export PATH="$HOME/dzil/bin:/opt/dzil/bin:$PATH"
-export PERL5LIB="$HOME/dzil/lib/perl5:/opt/dzil/lib/perl5"
-export PERL_MM_OPT="INSTALL_BASE=$HOME/dzil"
-export PERL_MB_OPT="--install_base $HOME/dzil"
-dzil() { perl /opt/dzil/bin/dzil "$@"; }
-"#;
-
-const DZIL_DEPENDENCIES: &str = r#"
-mkdir -p ~/dzil
-cat > ../upt.toml <<END
-[perl]
-default = "author"
-[perl.author]
-perl = "$(command -v perl)"
-install-base = "$HOME/dzil"
-lib = ["/opt/dzil/lib/perl5"]
-END
 install() {
     if [ -s ../missing ]; then
-        xargs upt --config ../upt.toml cpan install --no-test < ../missing
+        xargs upt cpan install --no-test < ../missing
     fi
 }
 if [ -f alienfile ]; then
@@ -57,7 +39,9 @@ if [ -f alienfile ]; then
         install
     done
 fi
-dzil authordeps --missing > ../missing
+# Plugins under inc:: are the project's own.
+perl /opt/dzil/bin/dzil authordeps --missing > ../all
+sed '/^inc::/d' ../all > ../missing
 install
 "#;
 
@@ -66,9 +50,59 @@ set -e
 perl -MModule::Build -e 1 2> /dev/null || upt cpan install --no-test Module::Build
 "#;
 
+/// Removes earlier builds of the distribution named by the first argument, so
+/// that a build that packages whatever it finds does not include them. A file
+/// that Git tracks or `MANIFEST` lists is there on purpose, and is kept.
+const PRUNE: &str = r#"
+use strict;
+use warnings;
+use File::Find;
+my $name = shift;
+defined $name && length $name or exit;
+my %keep;
+sub keep {
+    my $path = shift;
+    do { $keep{$path} = 1 } while $path =~ s{/[^/]*\z}{};
+}
+if (-e '.git' && open my $git, '-|', 'git ls-files -z 2> /dev/null') {
+    local $/ = "\0";
+    while (<$git>) { chomp; keep($_) }
+}
+if (open my $manifest, '<', 'MANIFEST') {
+    while (<$manifest>) { keep($1) if /^(\S+)/ }
+}
+my $build = qr/\Q$name\E-v?[0-9][0-9._]*(?:-TRIAL[0-9]*)?/;
+my @found;
+find({ no_chdir => 1, wanted => sub {
+    (my $path = $_) =~ s{^\./}{};
+    if ($path eq '.git') { $File::Find::prune = 1; return }
+    (my $base = $path) =~ s{.*/}{};
+    my $old = -l $_ || !-d _
+        ? $base =~ /\A(?:$build\.tar\.gz|\.$build\.tar\.gz\.[0-9]+\.partial)\z/
+        : $base =~ /\A$build\z/;
+    return if !$old || $keep{$path};
+    $File::Find::prune = 1;
+    push @found, $path;
+} }, '.');
+if (@found) {
+    print STDERR "upt-cip2: leaving out an earlier build: $_\n" for @found;
+    system('rm', '-rf', '--', @found) == 0 or die "cannot remove earlier builds\n";
+}
+"#;
+
+// Each of these passes the distribution's name to PRUNE, which is `$1`, as soon
+// as it is known and before anything lists the project's files.
+
+const DIST_ZILLA: &str = r#"
+set -e
+perl -e "$1" "$(perl -ne 'last if /^\s*\[/; if (/^\s*name\s*=\s*([^\s;]+)/) { print $1; last }' dist.ini)"
+perl /opt/dzil/bin/dzil build
+"#;
+
 const MODULE_BUILD: &str = r#"
 set -e
 perl Build.PL
+perl -e "$1" "$(perl -MModule::Build -e 'print Module::Build->current->dist_name')"
 [ -f MANIFEST ] || perl Build manifest
 perl Build dist
 "#;
@@ -76,14 +110,17 @@ perl Build dist
 const MAKEMAKER: &str = r#"
 set -e
 perl Makefile.PL
+perl -e "$1" "$(perl -ne 'print $1 if /^DISTNAME = (\S+)/' Makefile)"
 [ -f MANIFEST ] || make manifest
 make dist
 "#;
 
-/// Prints the archives the build made. A project can contain older ones, which
-/// the copy left with their original times.
-const FIND: &str = r#"
-find . -maxdepth 1 -type f -name '*.tar.gz' -newer ../started
+/// Lists the archives in the current directory: inode, modification time,
+/// checksum and name. Building one changes at least one of the first three.
+/// Which of two times is later says nothing, as a copied file can have any. The
+/// change time will not do: `make dist` can hard link files, which alters it.
+const LIST: &str = r#"
+find . -maxdepth 1 -type f -name '*.tar.gz' -printf '%i %T@ ' -exec sha256sum {} \;
 "#;
 
 /// A built distribution archive.
@@ -97,12 +134,13 @@ pub struct Archive {
 /// any archive of the same name.
 pub fn build(project: &Project, output: &Path) -> Result<Archive> {
     let kind = project.build_type()?;
-    let author = target::author(&project.config).map_err(anyhow::Error::msg)?;
+    let author = project.author()?;
     let container = environment::ensure(&project.root, &author)?;
 
     let dir = docker::capture(&["exec", &container, "sh", "-c", COPY])
         .context("copying the project into the authoring environment")?;
-    let archive = build_in(project, kind, &container, &dir)
+    let archive = git::stage(&project.root, &container, &dir)
+        .and_then(|()| build_in(project, kind, &container, &dir))
         .and_then(|name| fetch(&container, &format!("{dir}/src/{name}"), &name, output))
         .with_context(|| {
             format!("the build failed; to look into it, see {dir} in 'upt cip2 shell --author'")
@@ -117,14 +155,12 @@ fn build_in(project: &Project, kind: BuildType, container: &str, dir: &str) -> R
     let src = format!("{dir}/src");
     let script = |what: &str, script: &str| {
         eprintln!("upt-cip2: {what}");
-        run(container, &src, &["sh", "-c", script]).with_context(|| format!("{what} failed"))
+        run(container, &src, &["sh", "-c", script, "sh", PRUNE])
+            .with_context(|| format!("{what} failed"))
     };
 
     match kind {
-        BuildType::DistZilla => script(
-            "installing author dependencies",
-            &format!("{DZIL}{DZIL_DEPENDENCIES}"),
-        )?,
+        BuildType::DistZilla => script("installing author dependencies", DIST_ZILLA_DEPENDENCIES)?,
         BuildType::ModuleBuild => script("installing Module::Build", MODULE_BUILD_DEPENDENCIES)?,
         BuildType::Makemaker => {}
     }
@@ -137,18 +173,31 @@ fn build_in(project: &Project, kind: BuildType, container: &str, dir: &str) -> R
         run(container, &src, &command).with_context(|| format!("pre_build hook {hook} failed"))?;
     }
 
-    docker::capture(&["exec", container, "touch", &format!("{dir}/started")])?;
+    let list = || docker::capture(&["exec", "--workdir", &src, container, "sh", "-c", LIST]);
+    let before = list()?;
     match kind {
-        BuildType::DistZilla => script("building with Dist::Zilla", &format!("{DZIL}dzil build"))?,
+        BuildType::DistZilla => script("building with Dist::Zilla", DIST_ZILLA)?,
         BuildType::ModuleBuild => script("building with Module::Build", MODULE_BUILD)?,
         BuildType::Makemaker => script("building with ExtUtils::MakeMaker", MAKEMAKER)?,
     }
+    built(&before, &list()?)
+}
 
-    let found = docker::capture(&["exec", "--workdir", &src, container, "sh", "-c", FIND])?;
-    match found.lines().collect::<Vec<_>>()[..] {
-        [name] => Ok(name.trim_start_matches("./").to_string()),
+/// The one archive that is new or changed between two outputs of [`LIST`].
+fn built(before: &str, after: &str) -> Result<String> {
+    let before: Vec<_> = before.lines().collect();
+    let names: Vec<_> = after
+        .lines()
+        .filter(|line| !before.contains(line))
+        .filter_map(|line| line.split_once(" ./").map(|(_, name)| name))
+        .collect();
+    match names[..] {
+        [name] => Ok(name.to_string()),
         [] => bail!("the build did not produce a .tar.gz archive"),
-        _ => bail!("the build produced more than one archive:\n{found}"),
+        _ => bail!(
+            "the build produced more than one archive: {}",
+            names.join(", ")
+        ),
     }
 }
 
@@ -192,5 +241,23 @@ fn sha256(path: &Path) -> Result<String> {
             0 => return Ok(format!("{:x}", hash.finalize())),
             n => hash.update(&buffer[..n]),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_built_archive_is_the_one_that_changed() {
+        let before = "1 9.5 aa  ./Foo-1.00.tar.gz\n2 9.5 bb  ./Other File-9.tar.gz";
+        let new = format!("{before}\n3 5.0 cc  ./Foo-1.01.tar.gz");
+        assert_eq!(built(before, &new).unwrap(), "Foo-1.01.tar.gz");
+        for changed in ["7 9.5 aa", "1 9.4 aa", "1 9.5 dd"] {
+            let after = before.replace("1 9.5 aa", changed);
+            assert_eq!(built(before, &after).unwrap(), "Foo-1.00.tar.gz");
+        }
+        assert!(built(before, before).is_err());
+        assert!(built("", before).is_err());
     }
 }
