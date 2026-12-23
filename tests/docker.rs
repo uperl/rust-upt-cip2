@@ -776,6 +776,7 @@ WriteMakefile(NAME => 'Foo', VERSION_FROM => 'lib/Foo.pm', MIN_PERL_VERSION => '
 }
 
 #[test]
+#[cfg(unix)]
 #[ignore = "needs docker"]
 fn an_archive_cannot_redirect_the_test_to_the_checkout() {
     let project = testable("symlink", PLAIN, "ok 1;");
