@@ -15,6 +15,9 @@ const QUADMATH_MINOR: u32 = 22;
 /// plain Perl can be requested, so checking only the matrix is not enough.
 const PERL_ID_PREFIX: &str = "perl-";
 
+/// The identity of the authoring environment, also closed to profiles.
+pub const AUTHOR_ID: &str = "author";
+
 /// Variables that CIP2 sets to provide the target's Perl, its modules and UPT.
 /// A project cannot override them. Others, such as `PERL5OPT`, are the
 /// project's to use, provided that Perl and UPT still work.
@@ -60,6 +63,7 @@ impl Target {
     pub fn option(&self) -> String {
         match &self.profile {
             Some(name) => format!("--profile {name}"),
+            None if self.id == AUTHOR_ID => "--author".to_string(),
             None => format!("--perl {}", self.perl.selector),
         }
     }
@@ -123,6 +127,21 @@ pub fn perl_id(perl: Selector) -> String {
 
 /// The target for a plain Perl, whether or not it is in the matrix.
 pub fn for_perl(config: &Config, perl: Selector) -> Result<Target, Vec<String>> {
+    plain(config, perl_id(perl), perl)
+}
+
+/// The environment the distribution is built in. It is not a test target, so
+/// the test settings do not apply to it.
+pub fn author(config: &Config) -> Result<Target, String> {
+    let perl = config.build.perl.unwrap_or_else(Selector::latest_stable);
+    let mut target = plain(config, AUTHOR_ID.to_string(), perl)
+        .map_err(|problems| format!("build.perl: {}", problems.join("; ")))?;
+    target.install_dependencies = false;
+    target.post_test.clear();
+    Ok(target)
+}
+
+fn plain(config: &Config, id: String, perl: Selector) -> Result<Target, Vec<String>> {
     let profile = Profile {
         perl,
         arch: None,
@@ -135,7 +154,7 @@ pub fn for_perl(config: &Config, perl: Selector) -> Result<Target, Vec<String>> 
         cpan: Vec::new(),
         post_test: Vec::new(),
     };
-    let mut target = resolve(config, perl_id(perl), &profile)?;
+    let mut target = resolve(config, id, &profile)?;
     target.profile = None;
     Ok(target)
 }
@@ -146,6 +165,9 @@ fn for_profile(config: &Config, name: &str, profile: &Profile) -> Result<Target,
         problems.push(format!(
             "names starting with '{PERL_ID_PREFIX}' are reserved for plain Perl targets"
         ));
+    }
+    if name == AUTHOR_ID {
+        problems.push("this name is reserved for the authoring environment".to_string());
     }
     let target = resolve(config, name.to_string(), profile)
         .map_err(|found| problems.extend(found))
@@ -293,6 +315,16 @@ mod tests {
         let err = error("[profile.\"perl-5.40\"]\nperl = \"5.40\"\nthreads = true");
         assert!(err.contains("profile 'perl-5.40'"), "{err}");
         assert!(err.contains("reserved"), "{err}");
+        assert!(error("[profile.author]\nperl = '5.40'").contains("reserved"));
+    }
+
+    #[test]
+    fn the_authoring_environment_ignores_test_settings() {
+        let text = "schema = 1\n[build]\nperl = '5.42'\n[hooks]\npost_test = [['x']]";
+        let target = author(&Config::parse(text).unwrap()).unwrap();
+        assert_eq!(target.perl.selector.to_string(), "5.42");
+        assert_eq!(target.option(), "--author");
+        assert!(target.post_test.is_empty() && !target.install_dependencies);
     }
 
     #[test]

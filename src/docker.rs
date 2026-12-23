@@ -2,6 +2,7 @@
 
 use std::ffi::OsStr;
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
@@ -126,6 +127,30 @@ pub fn containers(labels: &[(&str, &str)]) -> Result<Vec<Container>> {
 pub fn label(container: &str, name: &str) -> Result<String> {
     let format = format!("{{{{index .Config.Labels {name:?}}}}}");
     capture(&["container", "inspect", "--format", &format, container])
+}
+
+/// Run docker for its effect. Its output goes to stderr, keeping stdout for the
+/// command's own result.
+pub fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<()> {
+    let status = command(args)
+        .stdin(Stdio::null())
+        .stdout(std::io::stderr())
+        .status()
+        .context("running docker")?;
+    if !status.success() {
+        bail!("{status}");
+    }
+    Ok(())
+}
+
+/// Copy a file from a container to the absolute path `to`.
+pub fn copy_out(container: &str, from: &str, to: &Path) -> Result<()> {
+    capture(&[
+        OsStr::new("cp"),
+        OsStr::new(&format!("{container}:{from}")),
+        to.as_os_str(),
+    ])
+    .map(drop)
 }
 
 /// Run docker attached to our own stdin, stdout and stderr, and return its

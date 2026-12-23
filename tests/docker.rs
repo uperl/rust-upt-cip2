@@ -320,3 +320,131 @@ fn shells_get_a_terminal_and_missing_ones_are_explained() {
     // The shell's exit leaves the environment running.
     assert!(project.ok(&["status"]).ends_with("running"));
 }
+
+/// Build, and return the archive's file name and contents listing.
+fn build(project: &Project) -> (String, String) {
+    let json: serde_json::Value =
+        serde_json::from_str(&project.ok(&["build", "--output", "out", "--json"])).unwrap();
+    let path = json["path"].as_str().unwrap();
+    let sum = Command::new("sha256sum").arg(path).output().unwrap();
+    let sum = String::from_utf8(sum.stdout).unwrap();
+    assert_eq!(sum.split(' ').next(), json["sha256"].as_str());
+    let list = Command::new("tar").args(["tzf", path]).output().unwrap();
+    assert!(list.status.success(), "{list:?}");
+    let name = Path::new(path).file_name().unwrap().to_str().unwrap();
+    (name.to_string(), String::from_utf8(list.stdout).unwrap())
+}
+
+fn write_module(project: &Project, version: &str) {
+    let text = format!("package Foo;\n# ABSTRACT: Test\nour $VERSION = '{version}';\n1;\n");
+    std::fs::write(project.0.join("lib/Foo.pm"), text).unwrap();
+}
+
+const MAKEFILE_PL: &str = "use ExtUtils::MakeMaker;
+WriteMakefile(NAME => 'Foo', VERSION_FROM => 'lib/Foo.pm');
+";
+
+#[test]
+#[ignore = "needs docker"]
+fn makemaker_builds_the_current_tree_and_leaves_it_alone() {
+    let hooks = "[hooks]
+        pre_build = [
+            ['touch', 'lib/A B.pm'],
+            { shell = 'bash', script = 'echo $((1 + 1)) > lib/two.txt' },
+        ]";
+    let project = Project::new("mm", &format!("[build]\nperl = '5.44.0'\n{hooks}"));
+    write_module(&project, "1.00");
+    std::fs::write(project.0.join("Makefile.PL"), MAKEFILE_PL).unwrap();
+    std::fs::write(project.0.join("Foo-0.99.tar.gz"), "stale").unwrap();
+    let (name, list) = build(&project);
+    assert_eq!(name, "Foo-1.00.tar.gz");
+    for file in ["lib/Foo.pm", "lib/two.txt", "META.json"] {
+        assert!(list.contains(&format!("Foo-1.00/{file}\n")), "{list}");
+    }
+    let mut left: Vec<_> = std::fs::read_dir(&project.0)
+        .unwrap()
+        .chain(std::fs::read_dir(project.0.join("lib")).unwrap())
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        [
+            "Foo-0.99.tar.gz",
+            "Foo.pm",
+            "Makefile.PL",
+            "cip2.toml",
+            "lib",
+            "out"
+        ]
+    );
+
+    // A changed tree is never answered with the previous archive.
+    write_module(&project, "1.01");
+    assert_eq!(build(&project).0, "Foo-1.01.tar.gz");
+    let status = project.ok(&["status"]);
+    assert!(
+        status.starts_with("author ") && status.ends_with("running"),
+        "{status}"
+    );
+    assert_eq!(
+        project.ok(&[
+            "exec",
+            "--author",
+            "--",
+            "sh",
+            "-c",
+            "ls -d ~/build.* | wc -l"
+        ]),
+        "0"
+    );
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn module_build_builds() {
+    let project = Project::new("mb", "[build]\nperl = '5.44.0'");
+    write_module(&project, "1.00");
+    let build_pl = "use Module::Build;
+        Module::Build->new(module_name => 'Foo', license => 'perl', dist_author => 'x',
+            dist_abstract => 'x')
+            ->create_build_script;";
+    std::fs::write(project.0.join("Build.PL"), build_pl).unwrap();
+    let (name, list) = build(&project);
+    assert_eq!(name, "Foo-1.00.tar.gz");
+    assert!(list.contains("Foo-1.00/META.json\n"), "{list}");
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn dist_zilla_builds_with_a_plugin_that_is_not_in_the_image() {
+    let project = Project::new("dzil", "[build]\nperl = '5.44.0'");
+    write_module(&project, "1.00");
+    let ini = "name = Foo\nversion = 1.00\nauthor = x\nlicense = Perl_5
+copyright_holder = x\n[@Basic]\n[OnlyCorePrereqs]\n";
+    std::fs::write(project.0.join("dist.ini"), ini).unwrap();
+    let (name, list) = build(&project);
+    assert_eq!(name, "Foo-1.00.tar.gz");
+    assert!(list.contains("Foo-1.00/Makefile.PL\n"), "{list}");
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn a_failed_build_can_be_investigated() {
+    let project = Project::new(
+        "fail",
+        "[build]\nperl = '5.44.0'\n[hooks]\npre_build = [['false']]",
+    );
+    std::fs::write(project.0.join("Makefile.PL"), MAKEFILE_PL).unwrap();
+    let err = project.fails(&["build"]);
+    assert!(err.contains("pre_build hook [\"false\"] failed"), "{err}");
+    let dir = err.split("see ").nth(1).unwrap().split(' ').next().unwrap();
+    project.ok(&[
+        "exec",
+        "--author",
+        "--",
+        "test",
+        "-f",
+        &format!("{dir}/src/Makefile.PL"),
+    ]);
+}
