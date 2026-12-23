@@ -14,7 +14,7 @@ use crate::perl::Selector;
 use crate::target::{PerlTarget, Target};
 
 /// The UPT release installed in every container.
-pub const UPT_VERSION: &str = "0.1.5";
+pub const UPT_VERSION: &str = "0.1.6";
 
 /// Where the image keeps Dist::Zilla, apart from the target's modules.
 const DIST_ZILLA: &str = "/opt/dzil";
@@ -27,16 +27,23 @@ const PROBE: &str = r#"use Config; printf "%vd threads=%d debug=%d nv=%s ptrsize
 /// the Perl that UPT uses. `$1` is [`PROBE`].
 const CHECK: &str = r#"set -e; perl -e "$1"; upt --version; upt perl exec -- -e "$1""#;
 
-/// Where everything that needs the network happens. Not the multi-platform
-/// image: Docker's legacy builder does not tell its platforms apart in its
-/// cache, and would copy in a UPT built for another architecture.
-const BUILDER: &str = "--platform=linux/amd64 amd64/rust:1-bookworm";
+/// The static binaries of that release: the target triple, and the SHA-256
+/// checksum of its archive.
+const UPT_X86_64: (&str, &str) = (
+    "x86_64-unknown-linux-musl",
+    "1576525210a5560d25a1f3619289eef8c93c64cbfe357811648e3278424e2850",
+);
+const UPT_I686: (&str, &str) = (
+    "i686-unknown-linux-musl",
+    "55e52594780a968a08a92fb9b82d3edd77c541d655cf62fabbbb2913ced15b0c",
+);
 
 /// Everything that determines a prepared image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recipe {
     pub platform: &'static str,
     arch: Arch,
+    upt: (&'static str, &'static str),
     base: String,
     /// What [`PROBE`] must print.
     expected: String,
@@ -46,14 +53,15 @@ pub struct Recipe {
 
 impl Recipe {
     pub fn new(target: &Target, arch: Arch) -> Result<Self> {
-        let platform = match arch {
-            Arch::X86_64 => "linux/amd64",
-            Arch::I686 => "linux/386",
+        let (platform, upt) = match arch {
+            Arch::X86_64 => ("linux/amd64", UPT_X86_64),
+            Arch::I686 => ("linux/386", UPT_I686),
             other => bail!("the container backend does not support {other} yet"),
         };
         Ok(Recipe {
             platform,
             arch,
+            upt,
             base: format!("plicease/ciperl:{}", ciperl_tag(&target.perl, arch)?),
             expected: expected(&target.perl, arch),
             packages: target.packages.clone(),
@@ -81,7 +89,7 @@ impl Recipe {
         let base = docker::pin(&self.base, self.platform)?;
         eprintln!("upt-cip2: checking the Perl in {}", self.base);
         // The finished image is checked too. This finds the most likely
-        // problem before spending minutes compiling UPT.
+        // problem before building anything.
         let probed = docker::capture(&[
             "run",
             "--rm",
@@ -94,7 +102,7 @@ impl Recipe {
         ])?;
         compare(&probed, &self.expected).with_context(|| format!("{} is unsuitable", self.base))?;
 
-        eprintln!("upt-cip2: preparing the image; the first time, this compiles UPT");
+        eprintln!("upt-cip2: preparing the image");
         let built = docker::build(&image, self.platform, &self.dockerfile(&base));
         match (docker::image_id(&image)?, built) {
             // Another command may have finished building the same image, which
@@ -127,30 +135,26 @@ impl Recipe {
     }
 
     fn dockerfile(&self, base: &str) -> String {
-        // UPT's published Linux binaries need a newer glibc than these images
-        // have, so it is compiled on the same Debian release.
-        let upt = format!(
-            "--locked --git https://github.com/uperl/rust-upt --tag v{UPT_VERSION} --root /upt upt"
-        );
         let platform = self.platform;
-        let mut text = if self.arch == Arch::I686 {
-            self.dockerfile_i686(base, &upt)
+        let offline = self.arch == Arch::I686 && !self.packages.is_empty();
+        let mut text = if offline {
+            self.download_packages(base)
         } else {
-            format!(
-                r#"FROM {BUILDER} AS upt
-RUN cargo install {upt}
-FROM --platform={platform} {base}
-COPY --from=upt /upt/bin/upt /usr/local/bin/upt
-"#
-            )
+            format!("FROM --platform={platform} {base}\n")
         };
-        if !self.packages.is_empty() {
-            text += &if self.arch == Arch::I686 {
-                self.install_packages(&["apt-get", "--no-download"])
-            } else {
-                String::from("RUN [\"apt-get\", \"update\"]\n")
-                    + &self.install_packages(&["apt-get"])
-            };
+        // Docker itself does the download, so the image needs no HTTPS client.
+        let (triple, sha256) = self.upt;
+        let name = format!("upt-v{UPT_VERSION}-{triple}");
+        text += &format!(
+            r#"ADD https://github.com/uperl/rust-upt/releases/download/v{UPT_VERSION}/{name}.tar.gz /tmp/upt.tar.gz
+RUN echo "{sha256}  /tmp/upt.tar.gz" | sha256sum --check && tar -xzf /tmp/upt.tar.gz -C /usr/local/bin --no-same-owner --strip-components=1 {name}/upt && rm /tmp/upt.tar.gz
+"#
+        );
+        if offline {
+            text += &self.install_packages(&["apt-get", "--no-download"]);
+        } else if !self.packages.is_empty() {
+            text += "RUN [\"apt-get\", \"update\"]\n";
+            text += &self.install_packages(&["apt-get"]);
         }
         // Modules are installed for whatever the container is for. With
         // Dist::Zilla, that is Dist::Zilla itself, so that its plugins, hooks
@@ -180,47 +184,36 @@ ENV PATH={local_lib}/bin:{bin}$PATH PERL5LIB={perl5lib} PERL_MM_OPT=INSTALL_BASE
         format!("# check=skip=FromPlatformFlagConstDisallowed\n{text}")
     }
 
-    /// The stages before the packages are installed, for a 32-bit image. The
-    /// default seccomp profile of some Docker versions blocks socketcall(2),
-    /// which 32-bit glibc uses for all networking, and a build cannot choose
-    /// another. So UPT is cross-compiled, and packages are downloaded by a
-    /// 64-bit apt that is told what the image has and where it gets packages.
-    fn dockerfile_i686(&self, base: &str, upt: &str) -> String {
+    /// The start of a 32-bit image, with its packages downloaded and not yet
+    /// installed. The default seccomp profile of some Docker versions blocks
+    /// socketcall(2), which 32-bit glibc uses for all networking, and a build
+    /// cannot choose another. So a 64-bit apt downloads them, told what the
+    /// image has and where it gets packages.
+    fn download_packages(&self, base: &str) -> String {
         let platform = self.platform;
-        let mut text = format!(
+        let apt = [
+            "apt-get",
+            "--option=APT::Architecture=i386",
+            "--option=APT::Architectures=i386",
+            "--option=Dir::Etc=/base/apt",
+            "--option=Dir::State::status=/base/status",
+            "--option=Dir::State::lists=/base/lists",
+            "--option=Dir::Cache::archives=/base/archives",
+        ];
+        let update = serde_json::json!([&apt[..], &["update"]].concat());
+        let download = self.install_packages(&[&apt[..], &["--download-only"]].concat());
+        format!(
             r#"FROM --platform={platform} {base} AS base
-FROM {BUILDER} AS upt
-RUN apt-get update && apt-get install -y --no-install-recommends gcc-multilib && rustup target add i686-unknown-linux-gnu
-RUN cargo install --target i686-unknown-linux-gnu {upt}
-"#
-        );
-        if !self.packages.is_empty() {
-            let apt = [
-                "apt-get",
-                "--option=APT::Architecture=i386",
-                "--option=APT::Architectures=i386",
-                "--option=Dir::Etc=/base/apt",
-                "--option=Dir::State::status=/base/status",
-                "--option=Dir::State::lists=/base/lists",
-                "--option=Dir::Cache::archives=/base/archives",
-            ];
-            let update = serde_json::json!([&apt[..], &["update"]].concat());
-            text += &format!(
-                r#"FROM {BUILDER} AS packages
+FROM --platform=linux/amd64 amd64/debian:bookworm-slim AS packages
 COPY --from=base /etc/apt /base/apt
 COPY --from=base /var/lib/dpkg/status /base/status
 RUN mkdir -p /base/lists/partial /base/archives/partial
 RUN {update}
+{download}FROM base
+COPY --from=packages /base/lists /var/lib/apt/lists
+COPY --from=packages /base/archives /var/cache/apt/archives
 "#
-            );
-            text += &self.install_packages(&[&apt[..], &["--download-only"]].concat());
-        }
-        text += "FROM base\nCOPY --from=upt /upt/bin/upt /usr/local/bin/upt\n";
-        if !self.packages.is_empty() {
-            text += "COPY --from=packages /base/lists /var/lib/apt/lists\n";
-            text += "COPY --from=packages /base/archives /var/cache/apt/archives\n";
-        }
-        text
+        )
     }
 
     /// An instruction that installs the packages with the given apt command.
@@ -382,8 +375,7 @@ mod tests {
             if line.starts_with("FROM ") {
                 stage = line;
             } else if !stage.starts_with("FROM --platform=linux/amd64 ") {
-                let online = line.contains("apt-get") && !line.contains("--no-download")
-                    || line.contains("cargo");
+                let online = line.contains("apt-get") && !line.contains("--no-download");
                 assert!(!online, "{stage}: {line}");
             }
         }

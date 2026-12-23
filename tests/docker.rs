@@ -1,5 +1,5 @@
 //! Tests that create real containers. They need Docker, network access and,
-//! the first time, several minutes to compile UPT, so they run only on request:
+//! the first time, several minutes to pull images, so they run only on request:
 //!
 //!     cargo test --test docker -- --ignored
 
@@ -141,7 +141,7 @@ fn commands_run_in_the_matching_directory_and_keep_their_status() {
 #[ignore = "needs docker"]
 fn upt_installs_modules_for_the_target_perl() {
     let project = Project::new("upt", PLAIN);
-    assert_eq!(project.ok(&["exec", "--", "upt", "--version"]), "upt 0.1.5");
+    assert_eq!(project.ok(&["exec", "--", "upt", "--version"]), "upt 0.1.6");
     let version = project.ok(&["exec", "--", "upt", "perl", "exec", "--", "-e", "print $^V"]);
     assert_eq!(version, "v5.44.0");
     project.ok(&[

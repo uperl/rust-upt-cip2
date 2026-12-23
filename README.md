@@ -59,9 +59,9 @@ asks for.
 
 [UPT](https://github.com/uperl/rust-upt) is installed in every container, set up
 to install modules for the target's Perl or, in the authoring environment of a
-Dist::Zilla project, for Dist::Zilla. The first use of each architecture
-compiles it, which takes a few minutes; Docker caches the result. Images are built
-with BuildKit if Docker has it; set `DOCKER_BUILDKIT` to `0` or `1` to choose.
+Dist::Zilla project, for Dist::Zilla. CIP2 downloads a fixed release of it and
+verifies the checksum. Images are built with BuildKit if Docker has it; set
+`DOCKER_BUILDKIT` to `0` or `1` to choose.
 
 Commands run as the container's `cip` user, whose user ID is 1000. If yours
 differs, they may not be able to write to the project. `i686` containers run
@@ -161,8 +161,7 @@ distribution, if it is not the root of the repository, and the name of the
 artifact, which must differ if one workflow uses this more than once.
 
 The workflow compiles CIP2 from its own revision, so replace `main` with a commit
-to keep the version from changing. Prepared images are not cached yet, so every
-job also compiles UPT, which takes a few minutes.
+to keep the version from changing.
 
 ## Configuration
 
