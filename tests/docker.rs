@@ -594,3 +594,40 @@ fn git_works_in_linked_worktrees_and_submodules() {
     build_with_git(&worktree);
     build_with_git(&outer.0.join("submodule"));
 }
+
+#[test]
+#[ignore = "needs docker"]
+fn archives_listed_in_manifest_are_kept() {
+    let project = Project::new("manifest", "[build]\nperl = '5.44.0'");
+    write_module(&project, "1.00");
+    std::fs::write(project.0.join("Makefile.PL"), MAKEFILE_PL).unwrap();
+    std::fs::create_dir_all(project.0.join("test data")).unwrap();
+    for name in [
+        "test data/Foo-0.99.tar.gz",
+        "Foo-0.98.tar.gz",
+        "Foo-0.97.tar.gz",
+    ] {
+        std::fs::write(project.0.join(name), "fixture").unwrap();
+    }
+    // Not a Git repository, so only MANIFEST says what is intended.
+    let manifest = "MANIFEST\nMakefile.PL\nlib/Foo.pm
+'test data/Foo-0.99.tar.gz'\tquoted, with a comment\nFoo-0.98.tar.gz  plain\n";
+    std::fs::write(project.0.join("MANIFEST"), manifest).unwrap();
+
+    let out = project.run_in(&project.0, &["build", "--output", "out"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let pruned: Vec<_> = stderr
+        .lines()
+        .filter(|l| l.contains("leaving out"))
+        .collect();
+    assert_eq!(
+        pruned,
+        ["upt-cip2: leaving out an earlier build: Foo-0.97.tar.gz"]
+    );
+
+    let list = build(&project).1;
+    for file in ["test data/Foo-0.99.tar.gz", "Foo-0.98.tar.gz"] {
+        assert!(list.contains(&format!("Foo-1.00/{file}\n")), "{list}");
+    }
+}

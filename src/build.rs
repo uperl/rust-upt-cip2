@@ -68,8 +68,10 @@ if (-e '.git' && open my $git, '-|', 'git ls-files -z 2> /dev/null') {
     local $/ = "\0";
     while (<$git>) { chomp; keep($_) }
 }
-if (open my $manifest, '<', 'MANIFEST') {
-    while (<$manifest>) { keep($1) if /^(\S+)/ }
+if (-f 'MANIFEST') {
+    # The parser that `make dist` uses, so that both read it the same way.
+    require ExtUtils::Manifest;
+    keep($_) for keys %{ ExtUtils::Manifest::maniread('MANIFEST') || {} };
 }
 my $build = qr/\Q$name\E-v?[0-9][0-9._]*(?:-TRIAL[0-9]*)?/;
 my @found;
