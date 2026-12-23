@@ -101,12 +101,21 @@ pub fn pin(image: &str, platform: &str) -> Result<String> {
         .with_context(|| format!("{image} has no registry digest; remove it to have it pulled"))
 }
 
-/// Build an image from a Dockerfile that needs no context, and that names the
-/// platform of each stage: given one for the whole build, the legacy builder
-/// refuses to copy from a stage with another. Progress goes to stderr, keeping
+/// Build an image for `platform` from a Dockerfile that needs no context, and
+/// that names the platform of each stage. Progress goes to stderr, keeping
 /// stdout for the command the user asked for.
-pub fn build(image: &str, dockerfile: &str) -> Result<()> {
-    let mut child = command(&["build", "--tag", image, "-"])
+pub fn build(image: &str, platform: &str, dockerfile: &str) -> Result<()> {
+    let mut args = vec!["build", "--tag", image];
+    // BuildKit labels the image with the platform given here, whatever the last
+    // stage has. The legacy builder uses that of the last stage, and given one
+    // here, refuses to copy from a stage with another.
+    let buildkit = succeeds(&["buildx", "version"])?;
+    if buildkit {
+        args.extend(["--platform", platform]);
+    }
+    args.push("-");
+    let mut child = command(&args)
+        .env("DOCKER_BUILDKIT", if buildkit { "1" } else { "0" })
         .stdin(Stdio::piped())
         .stdout(std::io::stderr())
         .spawn()

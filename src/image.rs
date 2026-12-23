@@ -95,7 +95,7 @@ impl Recipe {
         compare(&probed, &self.expected).with_context(|| format!("{} is unsuitable", self.base))?;
 
         eprintln!("upt-cip2: preparing the image; the first time, this compiles UPT");
-        let built = docker::build(&image, &self.dockerfile(&base));
+        let built = docker::build(&image, self.platform, &self.dockerfile(&base));
         match (docker::image_id(&image)?, built) {
             // Another command may have finished building the same image, which
             // makes this one fail to name its own. The name identifies the
@@ -175,7 +175,9 @@ RUN mkdir -p {local_lib} ~/.config/upt && printf '%s\n' '[perl]' 'default = "tar
 ENV PATH={local_lib}/bin:{bin}$PATH PERL5LIB={perl5lib} PERL_MM_OPT=INSTALL_BASE={local_lib} PERL_MB_OPT="--install_base {local_lib}"
 "#
         );
-        text
+        // Each stage's platform is fixed on purpose. This has to come first; the
+        // legacy builder takes it for a comment.
+        format!("# check=skip=FromPlatformFlagConstDisallowed\n{text}")
     }
 
     /// The stages before the packages are installed, for a 32-bit image. The
