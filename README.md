@@ -61,7 +61,8 @@ post_test = [{ shell = "bash", script = "ls blib | wc -l" }]
 ```
 
 * Each `matrix.perl` entry is a target named `perl-VERSION`; each profile is a
-  target with the profile's name. Profiles do not multiply the matrix.
+  target with the profile's name, which cannot start with `perl-`. Profiles do
+  not multiply the matrix.
 * `build.type` is detected from `dist.ini`, `Build.PL` or `Makefile.PL`, in that
   order, when omitted. `build.perl` defaults to the latest stable series.
 * `arch` is one of `x86_64`, `i686`, `aarch64`, `armv7`, `ppc64le`, `riscv64` or

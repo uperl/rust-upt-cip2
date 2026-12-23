@@ -197,6 +197,7 @@ impl<'de> Deserialize<'de> for Hook {
                 if argv.first().is_none_or(String::is_empty) {
                     return Err(de::Error::custom("a hook command must name a program"));
                 }
+                reject_nul(&argv)?;
                 Ok(Hook::Command(argv))
             }
 
@@ -205,12 +206,21 @@ impl<'de> Deserialize<'de> for Hook {
                 if hook.shell.is_empty() {
                     return Err(de::Error::custom("a shell hook must name a shell"));
                 }
+                reject_nul([&hook.shell, &hook.script])?;
                 Ok(Hook::Shell(hook))
             }
         }
 
         deserializer.deserialize_any(HookVisitor)
     }
+}
+
+/// No process argument can contain a NUL.
+fn reject_nul<'a, E: de::Error>(strings: impl IntoIterator<Item = &'a String>) -> Result<(), E> {
+    if strings.into_iter().any(|text| text.contains('\0')) {
+        return Err(E::custom("a hook cannot contain a NUL character"));
+    }
+    Ok(())
 }
 
 impl Config {
@@ -310,5 +320,25 @@ mod tests {
         assert!(error("[hooks]\npost_test = [\"prove -l\"]").contains("array of strings"));
         assert!(error("[hooks]\npost_test = [[]]").contains("must name a program"));
         assert!(error("[hooks]\npost_test = [{ script = \"x\" }]").contains("shell"));
+    }
+
+    #[test]
+    fn nul_is_rejected_in_every_part_of_a_hook() {
+        for hook in [
+            r#"["a\u0000b"]"#,
+            r#"["perl", "a\u0000b"]"#,
+            r#"{ shell = "a\u0000b", script = "x" }"#,
+            r#"{ shell = "bash", script = "a\u0000b" }"#,
+        ] {
+            for body in [
+                format!("[hooks]\npre_build = [{hook}]"),
+                format!("[hooks]\npost_test = [{hook}]"),
+                format!("[profile.x]\nperl = \"5.40\"\npost_test = [{hook}]"),
+            ] {
+                let result = Config::parse(&format!("schema = 1\n{body}"));
+                let err = result.expect_err(&body).to_string();
+                assert!(err.contains("NUL"), "{body}: {err}");
+            }
+        }
     }
 }

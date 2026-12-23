@@ -11,6 +11,10 @@ use crate::perl::{Release, Selector};
 /// First stable series whose `Configure` supports quadmath.
 const QUADMATH_MINOR: u32 = 22;
 
+/// Starts the identity of every plain Perl target. No profile may use it: any
+/// plain Perl can be requested, so checking only the matrix is not enough.
+const PERL_ID_PREFIX: &str = "perl-";
+
 /// One fully resolved test target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Target {
@@ -104,13 +108,22 @@ pub fn for_perl(config: &Config, perl: Selector) -> Result<Target, Vec<String>> 
         cpan: Vec::new(),
         post_test: Vec::new(),
     };
-    let mut target = resolve(config, format!("perl-{perl}"), &profile)?;
+    let mut target = resolve(config, format!("{PERL_ID_PREFIX}{perl}"), &profile)?;
     target.profile = None;
     Ok(target)
 }
 
 fn for_profile(config: &Config, name: &str, profile: &Profile) -> Result<Target, Vec<String>> {
-    resolve(config, name.to_string(), profile).map_err(|problems| {
+    let mut problems = Vec::new();
+    if name.starts_with(PERL_ID_PREFIX) {
+        problems.push(format!(
+            "names starting with '{PERL_ID_PREFIX}' are reserved for plain Perl targets"
+        ));
+    }
+    let target = resolve(config, name.to_string(), profile)
+        .map_err(|found| problems.extend(found))
+        .ok();
+    target.filter(|_| problems.is_empty()).ok_or_else(|| {
         problems
             .into_iter()
             .map(|problem| format!("profile '{name}': {problem}"))
@@ -131,9 +144,17 @@ fn resolve(config: &Config, id: String, profile: &Profile) -> Result<Target, Vec
     if profile.longdouble && profile.quadmath {
         problems.push("longdouble and quadmath cannot be combined".to_string());
     }
-    for name in profile.env.keys() {
+    for (name, value) in &profile.env {
         if name.is_empty() || name.contains(['=', '\0']) {
             problems.push(format!("invalid environment variable name {name:?}"));
+        }
+        if value.contains('\0') {
+            problems.push(format!("the value of env.{name} contains a NUL character"));
+        }
+    }
+    for (setting, values) in [("packages", &profile.packages), ("cpan", &profile.cpan)] {
+        if values.iter().any(|value| value.contains('\0')) {
+            problems.push(format!("{setting} contains a NUL character"));
         }
     }
 
@@ -231,10 +252,27 @@ mod tests {
     #[test]
     fn duplicate_identities_are_rejected() {
         assert!(error("[matrix]\nperl = [\"5.40\", \"5.40\"]").contains("'perl-5.40'"));
-        assert!(
-            error("[matrix]\nperl = [\"5.40\"]\n[profile.\"perl-5.40\"]\nperl = \"5.8\"")
-                .contains("'perl-5.40'")
-        );
+    }
+
+    #[test]
+    fn generated_identities_are_reserved() {
+        // Rejected even with no matrix: `--perl 5.40` would generate the same
+        // identity for a different Perl.
+        let err = error("[profile.\"perl-5.40\"]\nperl = \"5.40\"\nthreads = true");
+        assert!(err.contains("profile 'perl-5.40'"), "{err}");
+        assert!(err.contains("reserved"), "{err}");
+    }
+
+    #[test]
+    fn nul_is_rejected_in_strings_passed_to_processes() {
+        for setting in [
+            r#"env.X = "a\u0000b""#,
+            r#"packages = ["a\u0000b"]"#,
+            r#"cpan = ["a\u0000b"]"#,
+        ] {
+            let err = error(&format!("[profile.x]\nperl = \"5.40\"\n{setting}"));
+            assert!(err.contains("NUL"), "{setting}: {err}");
+        }
     }
 
     #[test]
