@@ -434,6 +434,32 @@ copyright_holder = x\n[@Basic]\n[OnlyCorePrereqs]\n";
 
 #[test]
 #[ignore = "needs docker"]
+fn an_alienfile_can_use_modules_that_are_not_in_the_image() {
+    let project = Project::new("alienfile", "[build]\nperl = '5.44.0'");
+    write_module(&project, "1.00");
+    let ini = "name = Foo\nversion = 1.00\nauthor = x\nlicense = Perl_5
+copyright_holder = x\n[@Basic]\n";
+    std::fs::write(project.0.join("dist.ini"), ini).unwrap();
+    let write = |uses: &str| {
+        let alienfile = format!(
+            "use alienfile;\n{uses}\nprobe sub {{ 'share' }};\nshare {{
+    plugin 'Download::GitHub' => (github_user => 'x', github_repo => 'y');
+}};"
+        );
+        std::fs::write(project.0.join("alienfile"), alienfile).unwrap();
+    };
+    write("use Convert::Base32;");
+    let (_, list) = build(&project);
+    assert!(list.contains("Foo-1.00/alienfile\n"), "{list}");
+
+    // Any other mistake is reported as it is.
+    write("die 'broken alienfile';");
+    let err = project.fails(&["build"]);
+    assert!(err.contains("broken alienfile at "), "{err}");
+}
+
+#[test]
+#[ignore = "needs docker"]
 fn a_failed_build_can_be_investigated() {
     let project = Project::new(
         "fail",

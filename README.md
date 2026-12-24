@@ -84,7 +84,7 @@ them or `MANIFEST` lists them. Git works in the copy, including for a linked
 worktree or a submodule.
 
 * `dist-zilla` installs missing author dependencies, and those of an `alienfile`,
-  then runs `dzil build`.
+  including the plugins it uses, then runs `dzil build`.
 * `module-build` and `makemaker` build the `dist` target, first creating a
   `MANIFEST` if there is none.
 
