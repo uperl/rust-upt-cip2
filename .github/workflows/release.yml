@@ -31,21 +31,17 @@ jobs:
         ]}
 
   # Projects use distribution.yml as of this tag, such as `v0`. It moves only once
-  # every file of the release is there.
+  # every file of the release is there, and never back to an older release.
   major-tag:
     name: Move the major version tag
     needs: release
     if: needs.release.outputs.changed == 'true'
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
+        with:
+          # The script needs the tags.
+          fetch-depth: 0
       - env:
-          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.release.outputs.version }}
-        run: |
-          tag=v${VERSION%%.*}
-          refs=repos/$GITHUB_REPOSITORY/git/refs
-          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag"; then
-            gh api --method PATCH "$refs/tags/$tag" -f sha="$GITHUB_SHA" -F force=true
-          else
-            gh api --method POST "$refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA"
-          fi
+        run: .github/scripts/major-tag.sh "$VERSION"
