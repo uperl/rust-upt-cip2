@@ -114,6 +114,8 @@ perl = "5.44"
 
 [test]
 install_dependencies = true
+packages = ["libffi-dev"]
+cpan = ["version"]
 
 [matrix]
 perl = [

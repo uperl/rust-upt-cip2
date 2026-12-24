@@ -83,12 +83,20 @@ impl fmt::Display for BuildType {
 #[serde(deny_unknown_fields, default)]
 pub struct Test {
     pub install_dependencies: bool,
+    /// System packages for every target, in addition to the profile's own.
+    #[serde(deserialize_with = "arguments")]
+    pub packages: Vec<String>,
+    /// CPAN modules for every target, in addition to the profile's own.
+    #[serde(deserialize_with = "arguments")]
+    pub cpan: Vec<String>,
 }
 
 impl Default for Test {
     fn default() -> Self {
         Test {
             install_dependencies: true,
+            packages: Vec::new(),
+            cpan: Vec::new(),
         }
     }
 }
@@ -225,6 +233,15 @@ impl<'de> Deserialize<'de> for Hook {
     }
 }
 
+/// Strings that are passed to a process as arguments.
+fn arguments<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let strings = Vec::<String>::deserialize(deserializer)?;
+    if strings.iter().any(|text| text.contains('\0')) {
+        return Err(de::Error::custom("a value cannot contain a NUL character"));
+    }
+    Ok(strings)
+}
+
 /// No process argument can contain a NUL.
 fn reject_nul<'a, E: de::Error>(strings: impl IntoIterator<Item = &'a String>) -> Result<(), E> {
     if strings.into_iter().any(|text| text.contains('\0')) {
@@ -330,6 +347,15 @@ mod tests {
         assert!(error("[hooks]\npost_test = [\"prove -l\"]").contains("array of strings"));
         assert!(error("[hooks]\npost_test = [[]]").contains("must name a program"));
         assert!(error("[hooks]\npost_test = [{ script = \"x\" }]").contains("shell"));
+    }
+
+    #[test]
+    fn nul_is_rejected_in_shared_packages_and_modules() {
+        for setting in ["packages", "cpan"] {
+            let err = error(&format!("[test]\n{setting} = [\"a\\u0000b\"]"));
+            assert!(err.contains("NUL"), "{setting}: {err}");
+            assert!(err.contains("line 3"), "{setting}: {err}");
+        }
     }
 
     #[test]
