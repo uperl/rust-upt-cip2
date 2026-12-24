@@ -3,7 +3,7 @@ name = "upt-cip2"
 version = "0.1.0"
 edition = "2024"
 description = "CI Perl Mark II"
-repository = "https://github.com/uperl/upt-cip2"
+repository = "https://github.com/uperl/rust-upt-cip2"
 license = "MIT"
 
 [dependencies]

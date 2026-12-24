@@ -17,4 +17,35 @@ jobs:
     uses: uperl/action-rust-release-bin/.github/workflows/release.yml@v1
     with:
       publisher: "uperl"
+      # The defaults, and a static binary for Linux, which distribution.yml
+      # downloads.
+      targets: >-
+        {"include":[
+        {"target":"x86_64-unknown-linux-gnu","os":"ubuntu-latest"},
+        {"target":"i686-unknown-linux-gnu","os":"ubuntu-latest"},
+        {"target":"aarch64-unknown-linux-gnu","os":"ubuntu-latest"},
+        {"target":"x86_64-unknown-linux-musl","os":"ubuntu-latest"},
+        {"target":"aarch64-apple-darwin","os":"macos-15"},
+        {"target":"x86_64-pc-windows-msvc","os":"windows-latest"},
+        {"target":"i686-pc-windows-msvc","os":"windows-latest"}
+        ]}
 
+  # Projects use distribution.yml as of this tag, such as `v0`. It moves only once
+  # every file of the release is there.
+  major-tag:
+    name: Move the major version tag
+    needs: release
+    if: needs.release.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          tag=v${VERSION%%.*}
+          refs=repos/$GITHUB_REPOSITORY/git/refs
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag"; then
+            gh api --method PATCH "$refs/tags/$tag" -f sha="$GITHUB_SHA" -F force=true
+          else
+            gh api --method POST "$refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA"
+          fi
