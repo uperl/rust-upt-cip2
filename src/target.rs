@@ -143,7 +143,8 @@ pub fn author(config: &Config, kind: BuildType) -> Result<Target, String> {
     target.install_dependencies = false;
     target.dist_zilla = kind == BuildType::DistZilla;
     // Author tools commonly need Git, and the images do not have it.
-    target.packages.push("git".to_string());
+    target.packages = vec!["git".to_string()];
+    target.cpan.clear();
     target.post_test.clear();
     Ok(target)
 }
@@ -250,11 +251,22 @@ fn resolve(config: &Config, id: String, profile: &Profile) -> Result<Target, Vec
         arch: profile.arch,
         install_dependencies: config.test.install_dependencies,
         env: profile.env.clone(),
-        packages: profile.packages.clone(),
-        cpan: profile.cpan.clone(),
+        packages: combine(&config.test.packages, &profile.packages),
+        cpan: combine(&config.test.cpan, &profile.cpan),
         dist_zilla: false,
         post_test: [&config.hooks.post_test[..], &profile.post_test[..]].concat(),
     })
+}
+
+/// The shared values, then the profile's own, each only once.
+fn combine(shared: &[String], own: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    shared
+        .iter()
+        .chain(own)
+        .filter(|value| seen.insert(*value))
+        .cloned()
+        .collect()
 }
 
 /// Identities end up in container names, paths and CI job names.
@@ -328,11 +340,14 @@ mod tests {
 
     #[test]
     fn the_authoring_environment_ignores_test_settings() {
-        let text = "schema = 1\n[build]\nperl = '5.42'\n[hooks]\npost_test = [['x']]";
+        let text = "schema = 1\n[build]\nperl = '5.42'\n[hooks]\npost_test = [['x']]\n\
+                    [test]\npackages = ['ed']\ncpan = ['Text::Glob']";
         let target = author(&Config::parse(text).unwrap(), BuildType::Makemaker).unwrap();
         assert_eq!(target.perl.selector.to_string(), "5.42");
         assert_eq!(target.option(), "--author");
         assert!(target.post_test.is_empty() && !target.install_dependencies);
+        assert_eq!(target.packages, ["git"]);
+        assert!(target.cpan.is_empty());
     }
 
     #[test]
@@ -384,6 +399,39 @@ mod tests {
         ] {
             assert!(err.contains(want), "missing {want:?} in {err}");
         }
+    }
+
+    #[test]
+    fn shared_packages_and_modules_apply_to_every_target() {
+        let text = r#"
+            schema = 1
+            [test]
+            packages = ["libffi-dev", "ed"]
+            cpan = ["version"]
+            [matrix]
+            perl = ["5.40"]
+            [profile.plain]
+            perl = "5.40"
+            [profile.x]
+            perl = "5.40"
+            packages = ["zsh", "ed"]
+            cpan = ["forks", "version"]
+        "#;
+        let config = Config::parse(text).unwrap();
+        let mut targets = expand(&config).unwrap();
+        // A Perl that is not in the matrix.
+        targets.push(for_perl(&config, "5.42".parse().unwrap()).unwrap());
+        let got: Vec<_> = targets
+            .iter()
+            .map(|t| (t.id.as_str(), t.packages.join(" "), t.cpan.join(" ")))
+            .collect();
+        let want = [
+            ("perl-5.40", "libffi-dev ed", "version"),
+            ("plain", "libffi-dev ed", "version"),
+            ("x", "libffi-dev ed zsh", "version forks"),
+            ("perl-5.42", "libffi-dev ed", "version"),
+        ];
+        assert_eq!(got, want.map(|(id, p, c)| (id, p.into(), c.into())));
     }
 
     #[test]

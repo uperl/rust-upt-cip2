@@ -174,6 +174,8 @@ perl = "5.44"                   # the Perl used for authoring
 
 [test]
 install_dependencies = true     # the default
+packages = ["libffi-dev"]       # system packages for every target
+cpan = ["version"]              # extra CPAN modules for every target
 
 [matrix]
 perl = ["5.8.4", "5.38", "5.40"]
@@ -183,8 +185,8 @@ perl = "5.40"                   # required
 threads = true                  # also: debug, longdouble, quadmath
 arch = "i686"
 env.MY_VARIABLE = "1"
-packages = ["libzmq5"]          # system packages
-cpan = ["Capture::Tiny"]        # extra CPAN modules
+packages = ["libzmq5"]          # added to those in [test]
+cpan = ["Capture::Tiny"]        # added to those in [test]
 post_test = [["prove", "-v", "xt/example.t"]]
 
 [hooks]
@@ -197,6 +199,9 @@ post_test = [{ shell = "bash", script = "ls blib | wc -l" }]
   with `perl-`. Profiles do not multiply the matrix.
 * `build.type` is detected from `dist.ini`, `Build.PL` or `Makefile.PL`, in that
   order, when omitted. `build.perl` defaults to the latest stable series.
+* `test.packages` and `test.cpan` apply to every target, including any Perl given
+  with `--perl`, but not to the authoring environment. A profile's own come after
+  them.
 * `arch` is one of `x86_64`, `i686`, `aarch64`, `armv7`, `ppc64le`, `riscv64` or
   `s390x`. When omitted, it is the native architecture of wherever the target
   runs.

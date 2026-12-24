@@ -6,6 +6,9 @@ schema = 1
 [build]
 perl = "5.44.0"
 
+[test]
+packages = ["libsodium23"]
+
 [matrix]
 perl = ["5.8.4", "5.44.0"]
 
@@ -19,5 +22,6 @@ post_test = [["prove", "-bv", "t/sample.t"]]
 perl = "5.40.0"
 arch = "i686"
 debug = true
-packages = ["libsodium23"]
+
+[hooks]
 post_test = [["dpkg", "--status", "libsodium23"]]
