@@ -434,6 +434,61 @@ copyright_holder = x\n[@Basic]\n[OnlyCorePrereqs]\n";
 
 #[test]
 #[ignore = "needs docker"]
+fn an_alienfile_can_use_modules_that_are_not_in_the_image() {
+    let project = Project::new("alienfile", "[build]\nperl = '5.44.0'");
+    write_module(&project, "1.00");
+    let ini = "name = Foo\nversion = 1.00\nauthor = x\nlicense = Perl_5
+copyright_holder = x\n[@Basic]\n";
+    std::fs::write(project.0.join("dist.ini"), ini).unwrap();
+    let write = |uses: &str| {
+        let alienfile = format!(
+            "use alienfile;\n{uses}\nprobe sub {{ 'share' }};\nshare {{
+    plugin 'Download::GitHub' => (github_user => 'x', github_repo => 'y');
+}};"
+        );
+        std::fs::write(project.0.join("alienfile"), alienfile).unwrap();
+    };
+    write("use Convert::Base32;");
+    let (_, list) = build(&project);
+    assert!(list.contains("Foo-1.00/alienfile\n"), "{list}");
+
+    // Any other mistake is reported as it is.
+    write("die 'broken alienfile';");
+    let err = project.fails(&["build"]);
+    assert!(err.contains("broken alienfile at "), "{err}");
+
+    // So is a module that cannot be installed, with where it is used.
+    write("use CIP2::No::Such::Module;");
+    let err = project.fails(&["build"]);
+    assert!(err.contains("locate CIP2/No/Such/Module.pm"), "{err}");
+    assert!(err.contains("alienfile line 2"), "{err}");
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn modules_that_do_not_load_once_installed_are_not_retried_forever() {
+    let project = Project::new("alienfile-cycle", "[build]\nperl = '5.44.0'");
+    write_module(&project, "1.00");
+    let ini = "name = Foo\nversion = 1.00\nauthor = x\nlicense = Perl_5
+copyright_holder = x\n[@Basic]\n";
+    std::fs::write(project.0.join("dist.ini"), ini).unwrap();
+    // Each module is missing whenever the other one was the last time.
+    let alienfile = r#"use alienfile;
+my $module = -e 'flip' ? 'Text/Glob' : 'Convert/Base32';
+-e 'flip' ? unlink 'flip' : do { open my $fh, '>', 'flip' };
+die "Can't locate $module.pm in \@INC, still";
+"#;
+    std::fs::write(project.0.join("alienfile"), alienfile).unwrap();
+    let err = project.fails(&["build"]);
+    assert_eq!(err.matches("alienfile uses ").count(), 2, "{err}");
+    assert!(
+        err.contains("locate Convert/Base32.pm in @INC, still"),
+        "{err}"
+    );
+}
+
+#[test]
+#[ignore = "needs docker"]
 fn a_failed_build_can_be_investigated() {
     let project = Project::new(
         "fail",

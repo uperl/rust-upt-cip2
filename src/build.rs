@@ -33,9 +33,30 @@ install() {
         xargs upt cpan install --no-test < ../missing
     fi
 }
+# List what the alienfile needs in a phase. Listing it loads the alienfile, which
+# fails if a plugin or module that it uses is missing: install that and try again,
+# but only once for each module, as installing one may not make it load.
+missing() {
+    tried=" "
+    until perl /opt/dzil/bin/af missing -p "$1" > ../missing 2> ../errors; do
+        module=$(perl -ne 'if (m{^Can.t locate (\S+)\.pm in \@INC}) { print $1 =~ s{/}{::}gr; exit }' ../errors)
+        case "$tried" in *" $module "*) module= ;; esac
+        if [ -z "$module" ]; then
+            cat ../errors >&2
+            return 1
+        fi
+        tried="$tried$module "
+        echo "upt-cip2: alienfile uses $module, which is missing" >&2
+        if ! upt cpan install --no-test "$module"; then
+            cat ../errors >&2
+            return 1
+        fi
+    done
+    cat ../errors >&2
+}
 if [ -f alienfile ]; then
     for phase in configure any; do
-        perl /opt/dzil/bin/af missing -p "$phase" > ../missing
+        missing "$phase"
         install
     done
 fi

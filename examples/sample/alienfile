@@ -1,0 +1,12 @@
+# Not used to install anything. It is here so that CI builds a distribution whose
+# alienfile cannot be loaded until CIP2 installs a plugin that is not in the image.
+use alienfile;
+
+probe sub { 'system' };
+
+share {
+  plugin 'Download::GitHub' => (
+    github_user => 'uperl',
+    github_repo => 'rust-upt-cip2',
+  );
+};
