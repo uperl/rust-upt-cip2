@@ -226,7 +226,8 @@ post_test = [{ shell = "bash", script = "ls blib | wc -l" }]
 * `cpan.mirror` is where every environment, including the authoring one, gets
   modules. It can be an overlay, which has distributions that are not on CPAN as
   well. By default UPT finds modules with MetaCPAN, and verifies their checksums. It
-  cannot verify those from a mirror, so the URL must be an `https://` one.
+  cannot verify those from a mirror, so the URL must be an `https://` one. It is
+  kept in images and shown in logs, so it cannot have a user name or password.
 * `arch` is one of `x86_64`, `i686`, `aarch64`, `armv7`, `ppc64le`, `riscv64` or
   `s390x`. When omitted, it is the native architecture of wherever the target
   runs.
