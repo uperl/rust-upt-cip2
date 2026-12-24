@@ -60,6 +60,8 @@ pub struct Target {
     pub env: BTreeMap<String, String>,
     pub packages: Vec<String>,
     pub cpan: Vec<String>,
+    /// The CPAN mirror that modules come from, if not from MetaCPAN.
+    pub cpan_mirror: Option<String>,
     pub post_test: Vec<Hook>,
     /// Whether modules are installed for Dist::Zilla, rather than for a
     /// distribution being tested.
@@ -268,6 +270,7 @@ fn resolve(config: &Config, id: String, profile: &Profile) -> Result<Target, Vec
         env: profile.env.clone(),
         packages: combine(&config.test.packages, &profile.packages),
         cpan: combine(&config.test.cpan, &profile.cpan),
+        cpan_mirror: config.cpan.mirror.clone(),
         dist_zilla: false,
         post_test: [&config.hooks.post_test[..], &profile.post_test[..]].concat(),
     })

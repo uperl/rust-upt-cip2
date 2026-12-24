@@ -48,6 +48,7 @@ pub struct Recipe {
     /// What [`PROBE`] must print.
     expected: String,
     packages: Vec<String>,
+    cpan_mirror: Option<String>,
     dist_zilla: bool,
 }
 
@@ -65,6 +66,7 @@ impl Recipe {
             base: format!("plicease/ciperl:{}", ciperl_tag(&target.perl, arch)?),
             expected: expected(&target.perl, arch),
             packages: target.packages.clone(),
+            cpan_mirror: target.cpan_mirror.clone(),
             dist_zilla: target.dist_zilla,
         })
     }
@@ -172,10 +174,13 @@ RUN echo "{sha256}  /tmp/upt.tar.gz" | sha256sum --check && tar -xzf /tmp/upt.ta
         }
         let perl5lib = lib.join(":");
         let lib = serde_json::json!(lib);
+        let cpan = self.cpan_mirror.as_ref().map_or_else(String::new, |url| {
+            format!(r#" '[cpan]' 'source = "mirror"' 'mirror-base-url = "{url}"'"#)
+        });
         // Every variable set here is in `target::PROVISIONED_ENV`.
         text += &format!(
             r#"USER cip
-RUN mkdir -p {local_lib} ~/.config/upt && printf '%s\n' '[perl]' 'default = "target"' '[perl.target]' 'install-base = "{local_lib}"' 'lib = {lib}' > ~/.config/upt/config.toml
+RUN mkdir -p {local_lib} ~/.config/upt && printf '%s\n' '[perl]' 'default = "target"' '[perl.target]' 'install-base = "{local_lib}"' 'lib = {lib}'{cpan} > ~/.config/upt/config.toml
 ENV PATH={local_lib}/bin:{bin}$PATH PERL5LIB={perl5lib} PERL_MM_OPT=INSTALL_BASE={local_lib} PERL_MB_OPT="--install_base {local_lib}"
 "#
         );

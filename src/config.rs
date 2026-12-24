@@ -26,6 +26,8 @@ pub struct Config {
     #[serde(default)]
     pub build: Build,
     #[serde(default)]
+    pub cpan: Cpan,
+    #[serde(default)]
     pub test: Test,
     #[serde(default)]
     pub matrix: Matrix,
@@ -47,6 +49,15 @@ pub struct Build {
     pub kind: Option<BuildType>,
     /// The authoring Perl, independent of every target's Perl.
     pub perl: Option<Selector>,
+}
+
+/// Where every environment gets CPAN modules.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Cpan {
+    /// The base URL of a mirror to use instead of MetaCPAN.
+    #[serde(deserialize_with = "mirror")]
+    pub mirror: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -242,6 +253,21 @@ fn arguments<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, 
     Ok(strings)
 }
 
+/// The URL is written in a Dockerfile, a shell command and UPT's configuration, so
+/// it can only have characters that mean nothing special in any of them.
+fn mirror<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let url = String::deserialize(deserializer)?;
+    // UPT cannot verify what a mirror serves, so the connection has to be secure.
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Err(de::Error::custom("the mirror must be an https:// URL"));
+    };
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-._~:/%@+=,".contains(c);
+    if rest.is_empty() || rest.starts_with('/') || !rest.chars().all(plain) {
+        return Err(de::Error::custom(format!("invalid mirror URL {url:?}")));
+    }
+    Ok(Some(url))
+}
+
 /// No process argument can contain a NUL.
 fn reject_nul<'a, E: de::Error>(strings: impl IntoIterator<Item = &'a String>) -> Result<(), E> {
     if strings.into_iter().any(|text| text.contains('\0')) {
@@ -355,6 +381,21 @@ mod tests {
             let err = error(&format!("[test]\n{setting} = [\"a\\u0000b\"]"));
             assert!(err.contains("NUL"), "{setting}: {err}");
             assert!(err.contains("line 3"), "{setting}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_mirror_is_a_plain_https_url() {
+        let with = |url: &str| format!("[cpan]\nmirror = {}", toml::Value::from(url));
+        let url = "https://cpan.example:8443/a%20b/~me/";
+        let config = Config::parse(&format!("schema = 1\n{}", with(url))).unwrap();
+        assert_eq!(config.cpan.mirror.as_deref(), Some(url));
+        for url in ["http://x/", "file:///srv/cpan", "x", ""] {
+            assert!(error(&with(url)).contains("must be an https:// URL"));
+        }
+        for rest in ["", "/x", "x/'", "x/\"", "x/$y", "x/\\y", "x/ y", "x/\ny"] {
+            let err = error(&with(&format!("https://{rest}")));
+            assert!(err.contains("invalid mirror URL"), "{rest:?}: {err}");
         }
     }
 

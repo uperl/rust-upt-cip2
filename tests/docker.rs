@@ -804,6 +804,28 @@ post_test = [['perl', '-MText::Glob', '-e1']]",
 
 #[test]
 #[ignore = "needs docker"]
+fn modules_come_from_the_configured_mirror() {
+    let toml = format!("[cpan]\nmirror = 'https://cpan.metacpan.org/'\n{PLAIN}");
+    let project = Project::new("mirror", &toml);
+    let install = |module: &str| {
+        let args = ["exec", "--", "upt", "cpan", "install", "--no-test", module];
+        let out = project.run_in(&project.0, &args);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        (out.status.success(), stderr)
+    };
+    let (ok, err) = install("Text::Glob");
+    assert!(ok, "{err}");
+    project.ok(&["exec", "--", "perl", "-MText::Glob", "-e1"]);
+    // UPT says this only of a mirror's index.
+    let (ok, err) = install("No::Such::Module::Here");
+    assert!(
+        !ok && err.contains("not in the mirror package index"),
+        "{err}"
+    );
+}
+
+#[test]
+#[ignore = "needs docker"]
 fn a_passed_variable_reaches_the_tests_and_is_not_kept() {
     let project = testable(
         "pass-env",
