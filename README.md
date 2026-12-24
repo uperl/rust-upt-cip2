@@ -149,7 +149,7 @@ permissions:
 
 jobs:
   cip2:
-    uses: uperl/rust-upt-cip2/.github/workflows/distribution.yml@main
+    uses: uperl/rust-upt-cip2/.github/workflows/distribution.yml@v0
 ```
 
 One job builds the archive. Then each target has its own job, which checks that it
@@ -177,8 +177,9 @@ The token can only read, and expires when the job ends, but every module that is
 installed could use it until then. If the repository is private, that includes
 reading its contents.
 
-The workflow compiles CIP2 from its own revision, so replace `main` with a commit
-to keep the version from changing.
+`v0` is the newest release 0.x of CIP2. To keep the version from changing, use the
+tag of one release, such as `v0.2.0`, or a commit. The workflow downloads CIP2 if
+its own revision is a release, and otherwise, as with `main`, compiles it.
 
 ## Configuration
 

@@ -60,10 +60,39 @@ jobs:
           path: cip2
           persist-credentials: false
 
-      - name: Compile CIP2
+      # If that is a release, its program is downloaded. Any other revision is
+      # compiled, and so is a release whose files are not there yet.
+      - name: Install CIP2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ job.workflow_repository }}
+          REVISION: ${{ job.workflow_sha }}
         run: |
-          cargo install --locked --path cip2 --root "$RUNNER_TEMP/cip2"
+          mkdir -p "$RUNNER_TEMP/cip2/bin"
           echo "$RUNNER_TEMP/cip2/bin" >> "$GITHUB_PATH"
+
+          version=$(cargo metadata --manifest-path cip2/Cargo.toml --no-deps \
+            --format-version 1 | jq -r '.packages[0].version')
+          tag=v$version
+          name=upt-cip2-$tag-x86_64-unknown-linux-musl
+          released=$(gh api "repos/$REPOSITORY/commits/tags/$tag" --jq .sha || true)
+          digest=
+          if [ "$released" = "$REVISION" ]; then
+            digest=$(NAME=$name.tar.gz gh api "repos/$REPOSITORY/releases/tags/$tag" \
+              --jq '.assets[] | select(.name == env.NAME) | .digest' || true)
+          fi
+
+          if [[ "$digest" == sha256:* ]]; then
+            echo "Downloading $name"
+            cd "$RUNNER_TEMP"
+            gh release download "$tag" --repo "$REPOSITORY" --pattern "$name.tar.gz"
+            echo "${digest#sha256:}  $name.tar.gz" | sha256sum --check
+            tar -xzf "$name.tar.gz" -C cip2/bin --strip-components 1 "$name/upt-cip2"
+          else
+            echo "Compiling $REVISION, which is not a release with a program to download"
+            cargo install --locked --path cip2 --root "$RUNNER_TEMP/cip2"
+          fi
+          "$RUNNER_TEMP/cip2/bin/upt-cip2" --version
 
       - name: Check the configuration
         id: targets
