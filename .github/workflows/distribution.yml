@@ -16,6 +16,14 @@ on:
           run calls this more than once, each call needs its own.
         type: string
         default: distribution
+      github-token:
+        description: >-
+          Whether to pass this run's token to the tests, and to the installation
+          of what they need, as ALIEN_BUILD_GITHUB_TOKEN. For distributions that
+          use GitHub's API, which allows few requests without one. Every module
+          that is installed could read the token.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -142,7 +150,14 @@ jobs:
         working-directory: project/${{ inputs.directory }}
         env:
           ARCHIVE: ${{ needs.build.outputs.archive }}
-        run: upt-cip2 test "$TARGET" --archive "$RUNNER_TEMP/archive/$ARCHIVE"
+          # It can only read, as `permissions` says above.
+          ALIEN_BUILD_GITHUB_TOKEN: ${{ inputs.github-token && github.token || '' }}
+        run: |
+          pass=()
+          if [ -n "$ALIEN_BUILD_GITHUB_TOKEN" ]; then
+            pass=(--pass-env ALIEN_BUILD_GITHUB_TOKEN)
+          fi
+          upt-cip2 test "$TARGET" --archive "$RUNNER_TEMP/archive/$ARCHIVE" "${pass[@]}"
 
   # The one check to require: its name does not depend on the targets. It always
   # runs, since a skipped check would count as a success.

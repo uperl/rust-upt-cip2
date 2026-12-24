@@ -30,6 +30,21 @@ const PROVISIONED_ENV: &[&str] = &[
     "XDG_CONFIG_HOME",
 ];
 
+/// Check that a variable can be passed to a target from CIP2's own environment.
+pub fn check_passed_env(name: &str) -> Result<()> {
+    if name.is_empty() || name.contains('=') {
+        bail!("invalid environment variable name {name:?}");
+    }
+    if PROVISIONED_ENV.contains(&name) {
+        bail!("{name} is set by CIP2 to provide Perl and UPT, and cannot be passed");
+    }
+    // Docker would leave it out without saying so.
+    if std::env::var_os(name).is_none() {
+        bail!("{name} is not set, so it cannot be passed");
+    }
+    Ok(())
+}
+
 /// One fully resolved test target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Target {

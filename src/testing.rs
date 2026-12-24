@@ -89,8 +89,9 @@ impl Step {
     }
 }
 
-/// Test `archive` in the target's environment.
-pub fn test(root: &Path, target: &Target, archive: &Archive) -> Result<()> {
+/// Test `archive` in the target's environment. The variables named by `pass_env`
+/// are passed on from our own environment, and are not kept in the target's.
+pub fn test(root: &Path, target: &Target, archive: &Archive, pass_env: &[String]) -> Result<()> {
     let container = environment::ensure(root, target)?;
     let unpacked = docker::capture_with_input(
         &[
@@ -115,6 +116,9 @@ pub fn test(root: &Path, target: &Target, archive: &Archive) -> Result<()> {
         container: &container,
         dir,
         dist: format!("{dir}/dist/{name}"),
+        // Only the names. Docker reads the values from the environment, so that
+        // they are not in its arguments, which other users can see.
+        pass_env: pass_env.iter().map(|n| format!("--env={n}")).collect(),
     };
     run.all().with_context(|| {
         format!(
@@ -134,6 +138,8 @@ struct Run<'a> {
     dir: &'a str,
     /// The unpacked distribution.
     dist: String,
+    /// Options for `docker exec`.
+    pass_env: Vec<String>,
 }
 
 impl Run<'_> {
@@ -177,6 +183,7 @@ impl Run<'_> {
         if !self.target.env.contains_key("PERL_USE_UNSAFE_INC") {
             args.push("--env=PERL_USE_UNSAFE_INC=0");
         }
+        args.extend(self.pass_env.iter().map(String::as_str));
         args.push(self.container);
         args.extend(command);
         args
@@ -222,7 +229,9 @@ impl Run<'_> {
             return Ok(());
         }
         self.announce(&format!("installing {what}: {}", missing.join(" ")));
-        let mut command = vec!["exec", self.container];
+        let mut command = vec!["exec"];
+        command.extend(self.pass_env.iter().map(String::as_str));
+        command.push(self.container);
         command.extend(["upt", "cpan", "install", "--no-test", "--"]);
         command.extend(missing.iter().map(String::as_str));
         docker::run(&command).with_context(|| format!("installing {what} failed"))?;
