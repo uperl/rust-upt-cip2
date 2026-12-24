@@ -114,6 +114,10 @@ existing archive instead, and needs no authoring environment. For each target:
 4. The `post_test` hooks run in the unpacked distribution. It is built there but
    not installed, so use `prove -b` to test it.
 
+`--pass-env NAME` passes a variable from your environment to steps 2 to 4, for
+example a token that the tests need. It is not saved in the container or in the
+configuration, but anything that is installed or tested can read it.
+
 A target that fails does not stop the others. A line for each goes to standard
 output, and everything else to standard error:
 
@@ -159,6 +163,19 @@ every other job succeeded, and its name stays the same when the targets change.
 `directory` and `artifact` can be set using `with`: the directory of the
 distribution, if it is not the root of the repository, and the name of the
 artifact, which must differ if one workflow uses this more than once.
+
+GitHub's API allows few requests without a token, which can make tests fail at
+random if they, or an `alienfile` using `Download::GitHub`, need it. To pass them
+the token of the workflow run as `ALIEN_BUILD_GITHUB_TOKEN`, add this to the job:
+
+```yaml
+    with:
+      github-token: true
+```
+
+The token can only read, and expires when the job ends, but every module that is
+installed could use it until then. If the repository is private, that includes
+reading its contents.
 
 The workflow compiles CIP2 from its own revision, so replace `main` with a commit
 to keep the version from changing.

@@ -804,6 +804,26 @@ post_test = [['perl', '-MText::Glob', '-e1']]",
 
 #[test]
 #[ignore = "needs docker"]
+fn a_passed_variable_reaches_the_tests_and_is_not_kept() {
+    let project = testable(
+        "pass-env",
+        &format!("{PLAIN}\n[hooks]\npost_test = [['sh', '-c', 'test \"$SECRET\" = hush']]"),
+        "is $ENV{SECRET}, 'hush';",
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_upt-cip2"))
+        .args(["test", "--pass-env", "SECRET"])
+        .env("SECRET", "hush")
+        .current_dir(&project.0)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let env = project.ok(&["exec", "--", "env"]);
+    assert!(env.contains("PATH=") && !env.contains("SECRET"), "{env}");
+}
+
+#[test]
+#[ignore = "needs docker"]
 fn an_unsupported_perl_is_a_failure_even_without_installing_dependencies() {
     let project = testable("old-perl", "", "ok 1;");
     // Nothing else is missing, so that only the Perl version can fail.

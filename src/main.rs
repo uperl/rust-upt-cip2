@@ -76,6 +76,10 @@ enum Command {
         /// Test this archive instead of building one
         #[arg(long, value_name = "FILE")]
         archive: Option<PathBuf>,
+        /// Pass this environment variable to the tests, and to the installation
+        /// of what they need, without saving it; may be repeated
+        #[arg(long, value_name = "NAME")]
+        pass_env: Vec<String>,
     },
     /// Run a command in a target's environment
     Exec {
@@ -235,7 +239,8 @@ fn run(cli: Cli) -> Result<u8> {
             selection,
             all,
             archive,
-        } => return test(&project, &selection, all, archive.as_deref()),
+            pass_env,
+        } => return test(&project, &selection, all, archive.as_deref(), &pass_env),
         Command::Exec { selection, command } => {
             return environment::exec(&project.root, &selection.select(&project)?, &command);
         }
@@ -262,7 +267,16 @@ fn print(output: &str) -> Result<()> {
 
 /// Test one archive in every selected target, and print a line for each. A
 /// target that fails does not stop the others.
-fn test(project: &Project, selection: &Selection, all: bool, archive: Option<&Path>) -> Result<u8> {
+fn test(
+    project: &Project,
+    selection: &Selection,
+    all: bool,
+    archive: Option<&Path>,
+    pass_env: &[String],
+) -> Result<u8> {
+    for name in pass_env {
+        target::check_passed_env(name).context("--pass-env")?;
+    }
     let targets = if all {
         configured(project)?
     } else if selection.author {
@@ -291,7 +305,7 @@ fn test(project: &Project, selection: &Selection, all: bool, archive: Option<&Pa
         let release = target.perl.release.to_string();
         let options = target.perl.options().join(" ");
         eprintln!("upt-cip2: {id}: Perl {release} {options}");
-        let result = match testing::test(&project.root, target, &archive) {
+        let result = match testing::test(&project.root, target, &archive, pass_env) {
             Ok(()) => "PASS",
             Err(err) => {
                 eprintln!("upt-cip2: {id}: {err:#}");

@@ -20,3 +20,5 @@ jobs:
     uses: ./.github/workflows/distribution.yml
     with:
       directory: examples/sample
+      # Not needed. It is here to be tested.
+      github-token: true

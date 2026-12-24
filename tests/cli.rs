@@ -201,3 +201,18 @@ fn test_rejects_selections_that_make_no_sense() {
             .contains("no targets are configured")
     );
 }
+
+#[test]
+fn only_usable_variables_can_be_passed() {
+    let project = Scratch::new(&[("cip2.toml", design_example())]);
+    for (name, want) in [
+        ("CIP2_TEST_UNSET", "CIP2_TEST_UNSET is not set"),
+        ("PATH", "PATH is set by CIP2"),
+        // The value would be visible in the arguments.
+        ("A=B", "invalid environment variable name"),
+        ("", "invalid environment variable name"),
+    ] {
+        let err = project.fails(&["test", "--all", "--pass-env", name]);
+        assert!(err.contains(want), "{name}: {err}");
+    }
+}
