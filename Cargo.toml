@@ -1,6 +1,6 @@
 [package]
 name = "upt-cip2"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "CI Perl Mark II"
 repository = "https://github.com/uperl/rust-upt-cip2"
