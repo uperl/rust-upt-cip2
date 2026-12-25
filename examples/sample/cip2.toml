@@ -6,6 +6,9 @@ schema = 1
 [build]
 perl = "5.44.0"
 
+[cpan]
+mirror = "https://cpan.metacpan.org/"
+
 [test]
 packages = ["libsodium23"]
 

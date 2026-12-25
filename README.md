@@ -190,6 +190,9 @@ schema = 1                      # required
 type = "dist-zilla"             # or "module-build", "makemaker"
 perl = "5.44"                   # the Perl used for authoring
 
+[cpan]
+mirror = "https://www.cpan.org/"  # where to get modules, instead of MetaCPAN
+
 [test]
 install_dependencies = true     # the default
 packages = ["libffi-dev"]       # system packages for every target
@@ -220,6 +223,11 @@ post_test = [{ shell = "bash", script = "ls blib | wc -l" }]
 * `test.packages` and `test.cpan` apply to every target, including any Perl given
   with `--perl`, but not to the authoring environment. A profile's own come after
   them.
+* `cpan.mirror` is where every environment, including the authoring one, gets
+  modules. It can be an overlay, which has distributions that are not on CPAN as
+  well. By default UPT finds modules with MetaCPAN, and verifies their checksums. It
+  cannot verify those from a mirror, so the URL must be an `https://` one. It is
+  kept in images and shown in logs, so it cannot have a user name or password.
 * `arch` is one of `x86_64`, `i686`, `aarch64`, `armv7`, `ppc64le`, `riscv64` or
   `s390x`. When omitted, it is the native architecture of wherever the target
   runs.

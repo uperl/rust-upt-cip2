@@ -14,7 +14,7 @@ use crate::perl::Selector;
 use crate::target::{PerlTarget, Target};
 
 /// The UPT release installed in every container.
-pub const UPT_VERSION: &str = "0.1.6";
+pub const UPT_VERSION: &str = "0.1.7";
 
 /// Where the image keeps Dist::Zilla, apart from the target's modules.
 const DIST_ZILLA: &str = "/opt/dzil";
@@ -31,11 +31,11 @@ const CHECK: &str = r#"set -e; perl -e "$1"; upt --version; upt perl exec -- -e 
 /// checksum of its archive.
 const UPT_X86_64: (&str, &str) = (
     "x86_64-unknown-linux-musl",
-    "1576525210a5560d25a1f3619289eef8c93c64cbfe357811648e3278424e2850",
+    "c38757ba5914f6417cdc51edb6fff25fd35fce6ecfd1204f8cbbf13c7a9a8208",
 );
 const UPT_I686: (&str, &str) = (
     "i686-unknown-linux-musl",
-    "55e52594780a968a08a92fb9b82d3edd77c541d655cf62fabbbb2913ced15b0c",
+    "6184c9a23c9b5410614f47d69a65191f800f7c2a1a95c152332355b70a5fa280",
 );
 
 /// Everything that determines a prepared image.
@@ -48,6 +48,7 @@ pub struct Recipe {
     /// What [`PROBE`] must print.
     expected: String,
     packages: Vec<String>,
+    cpan_mirror: Option<String>,
     dist_zilla: bool,
 }
 
@@ -65,6 +66,7 @@ impl Recipe {
             base: format!("plicease/ciperl:{}", ciperl_tag(&target.perl, arch)?),
             expected: expected(&target.perl, arch),
             packages: target.packages.clone(),
+            cpan_mirror: target.cpan_mirror.clone(),
             dist_zilla: target.dist_zilla,
         })
     }
@@ -172,10 +174,13 @@ RUN echo "{sha256}  /tmp/upt.tar.gz" | sha256sum --check && tar -xzf /tmp/upt.ta
         }
         let perl5lib = lib.join(":");
         let lib = serde_json::json!(lib);
+        let cpan = self.cpan_mirror.as_ref().map_or_else(String::new, |url| {
+            format!(r#" '[cpan]' 'source = "mirror"' 'mirror-base-url = "{url}"'"#)
+        });
         // Every variable set here is in `target::PROVISIONED_ENV`.
         text += &format!(
             r#"USER cip
-RUN mkdir -p {local_lib} ~/.config/upt && printf '%s\n' '[perl]' 'default = "target"' '[perl.target]' 'install-base = "{local_lib}"' 'lib = {lib}' > ~/.config/upt/config.toml
+RUN mkdir -p {local_lib} ~/.config/upt && printf '%s\n' '[perl]' 'default = "target"' '[perl.target]' 'install-base = "{local_lib}"' 'lib = {lib}'{cpan} > ~/.config/upt/config.toml
 ENV PATH={local_lib}/bin:{bin}$PATH PERL5LIB={perl5lib} PERL_MM_OPT=INSTALL_BASE={local_lib} PERL_MB_OPT="--install_base {local_lib}"
 "#
         );

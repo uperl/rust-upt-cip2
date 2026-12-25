@@ -141,7 +141,7 @@ fn commands_run_in_the_matching_directory_and_keep_their_status() {
 #[ignore = "needs docker"]
 fn upt_installs_modules_for_the_target_perl() {
     let project = Project::new("upt", PLAIN);
-    assert_eq!(project.ok(&["exec", "--", "upt", "--version"]), "upt 0.1.6");
+    assert_eq!(project.ok(&["exec", "--", "upt", "--version"]), "upt 0.1.7");
     let version = project.ok(&["exec", "--", "upt", "perl", "exec", "--", "-e", "print $^V"]);
     assert_eq!(version, "v5.44.0");
     project.ok(&[
@@ -800,6 +800,28 @@ fn dependencies_are_installed_only_when_asked_for_and_needed() {
 post_test = [['perl', '-MText::Glob', '-e1']]",
     );
     test();
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn modules_come_from_the_configured_mirror() {
+    let toml = format!("[cpan]\nmirror = 'https://cpan.metacpan.org/'\n{PLAIN}");
+    let project = Project::new("mirror", &toml);
+    let install = |module: &str| {
+        let args = ["exec", "--", "upt", "cpan", "install", "--no-test", module];
+        let out = project.run_in(&project.0, &args);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        (out.status.success(), stderr)
+    };
+    let (ok, err) = install("Text::Glob");
+    assert!(ok, "{err}");
+    project.ok(&["exec", "--", "perl", "-MText::Glob", "-e1"]);
+    // UPT says this only of a mirror's index.
+    let (ok, err) = install("No::Such::Module::Here");
+    assert!(
+        !ok && err.contains("not in the mirror package index"),
+        "{err}"
+    );
 }
 
 #[test]

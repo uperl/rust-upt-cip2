@@ -26,6 +26,8 @@ pub struct Config {
     #[serde(default)]
     pub build: Build,
     #[serde(default)]
+    pub cpan: Cpan,
+    #[serde(default)]
     pub test: Test,
     #[serde(default)]
     pub matrix: Matrix,
@@ -47,6 +49,14 @@ pub struct Build {
     pub kind: Option<BuildType>,
     /// The authoring Perl, independent of every target's Perl.
     pub perl: Option<Selector>,
+}
+
+/// Where every environment gets CPAN modules.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Cpan {
+    /// The base URL of a mirror to use instead of MetaCPAN.
+    pub mirror: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -242,6 +252,26 @@ fn arguments<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, 
     Ok(strings)
 }
 
+/// The URL is written in a Dockerfile, a shell command and UPT's configuration, so
+/// it can only have characters that mean nothing special in any of them. It is also
+/// kept in images and shown in logs, so it cannot have a password, and no error
+/// quotes it.
+fn check_mirror(url: &str) -> Result<()> {
+    // UPT cannot verify what a mirror serves, so the connection has to be secure.
+    let Some(rest) = url.strip_prefix("https://") else {
+        bail!("cpan.mirror must be an https:// URL");
+    };
+    let host = rest.split('/').next().unwrap_or_default();
+    if host.contains('@') {
+        bail!("cpan.mirror cannot contain a user name or password, which would not stay secret");
+    }
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-._~:/%@+=,".contains(c);
+    if host.is_empty() || !rest.chars().all(plain) {
+        bail!("cpan.mirror is not a valid URL, or has characters that are not supported");
+    }
+    Ok(())
+}
+
 /// No process argument can contain a NUL.
 fn reject_nul<'a, E: de::Error>(strings: impl IntoIterator<Item = &'a String>) -> Result<(), E> {
     if strings.into_iter().any(|text| text.contains('\0')) {
@@ -268,7 +298,12 @@ impl Config {
                 bail!("unsupported schema {other}; this version of upt-cip2 supports {SCHEMA}")
             }
         }
-        toml::from_str(text).map_err(|err| anyhow!("{err}"))
+        let config: Self = toml::from_str(text).map_err(|err| anyhow!("{err}"))?;
+        // Not while parsing: those errors quote the line they are about.
+        if let Some(url) = &config.cpan.mirror {
+            check_mirror(url)?;
+        }
+        Ok(config)
     }
 }
 
@@ -355,6 +390,37 @@ mod tests {
             let err = error(&format!("[test]\n{setting} = [\"a\\u0000b\"]"));
             assert!(err.contains("NUL"), "{setting}: {err}");
             assert!(err.contains("line 3"), "{setting}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_mirror_is_a_plain_https_url() {
+        let with = |url: &str| format!("[cpan]\nmirror = {}", toml::Value::from(url));
+        for url in ["https://cpan.example:8443/a%20b/~me/", "https://x/@y"] {
+            let config = Config::parse(&format!("schema = 1\n{}", with(url))).unwrap();
+            assert_eq!(config.cpan.mirror.as_deref(), Some(url));
+        }
+        for url in ["http://x/", "file:///srv/cpan", "x", ""] {
+            assert!(error(&with(url)).contains("must be an https:// URL"));
+        }
+        for rest in ["", "/x", "x/'", "x/\"", "x/$y", "x/\\y", "x/ y", "x/\ny"] {
+            let err = error(&with(&format!("https://{rest}")));
+            assert!(err.contains("not a valid URL"), "{rest:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_mirror_with_credentials_is_rejected_without_showing_them() {
+        for url in [
+            "https://user:hush@x/",
+            "https://hush@x",
+            "https://:hush@x/",
+            "https://user:hu$sh@x/",
+            "http://user:hush@x/",
+        ] {
+            let err = error(&format!("[cpan]\nmirror = {}", toml::Value::from(url)));
+            assert!(err.starts_with("cpan.mirror"), "{err}");
+            assert!(!err.contains("hush") && !err.contains("hu$sh"), "{err}");
         }
     }
 

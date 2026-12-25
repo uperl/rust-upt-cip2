@@ -451,6 +451,10 @@ fn describe(target: &Target) -> Result<String> {
     );
     field("packages", target.packages.join(" "));
     field("cpan", target.cpan.join(" "));
+    field(
+        "cpan mirror",
+        target.cpan_mirror.clone().unwrap_or_default(),
+    );
     for (name, value) in &target.env {
         field("env", format!("{name}={value}"));
     }
