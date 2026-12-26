@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::cache::{Cache, Dependencies};
 use crate::config::BuildType;
 use crate::project::Project;
 use crate::{docker, environment, git};
@@ -165,15 +166,16 @@ impl Archive {
 
 /// Build the project's archive and put it in the directory `output`, replacing
 /// any archive of the same name.
-pub fn build(project: &Project, output: &Path) -> Result<Archive> {
+pub fn build(project: &Project, output: &Path, cache: &Cache) -> Result<Archive> {
     let kind = project.build_type()?;
     let author = project.author()?;
-    let container = environment::ensure(&project.root, &author)?;
+    let container = environment::ensure(&project.root, &author, cache)?;
+    let modules = environment::dependencies(&project.root, &author, &container, cache, &[])?;
 
     let dir = docker::capture(&["exec", &container, "sh", "-c", COPY])
         .context("copying the project into the authoring environment")?;
     let archive = git::stage(&project.root, &container, &dir)
-        .and_then(|()| build_in(project, kind, &container, &dir))
+        .and_then(|()| build_in(project, kind, &container, &dir, &modules))
         .and_then(|name| fetch(&container, &format!("{dir}/src/{name}"), &name, output))
         .with_context(|| {
             format!("the build failed; to look into it, see {dir} in 'upt cip2 shell --author'")
@@ -184,7 +186,13 @@ pub fn build(project: &Project, output: &Path) -> Result<Archive> {
 }
 
 /// Build in the copy at `dir`, and return the archive's file name.
-fn build_in(project: &Project, kind: BuildType, container: &str, dir: &str) -> Result<String> {
+fn build_in(
+    project: &Project,
+    kind: BuildType,
+    container: &str,
+    dir: &str,
+    modules: &Dependencies,
+) -> Result<String> {
     let src = format!("{dir}/src");
     let script = |what: &str, script: &str| {
         eprintln!("upt-cip2: {what}");
@@ -202,6 +210,9 @@ fn build_in(project: &Project, kind: BuildType, container: &str, dir: &str) -> R
         run(container, &src, &hook.argv())
             .with_context(|| format!("pre_build hook {hook} failed"))?;
     }
+
+    // Hooks install modules too, and are part of what identifies the cache.
+    modules.save();
 
     let list = || docker::capture(&["exec", "--workdir", &src, container, "sh", "-c", LIST]);
     let before = list()?;
@@ -261,7 +272,7 @@ fn fetch(container: &str, from: &str, name: &str, output: &Path) -> Result<Archi
     })
 }
 
-fn sha256(path: &Path) -> Result<String> {
+pub fn sha256(path: &Path) -> Result<String> {
     let reading = || format!("reading {}", path.display());
     let mut file = std::fs::File::open(path).with_context(reading)?;
     let mut hash = Sha256::new();

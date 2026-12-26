@@ -24,9 +24,20 @@ on:
           that is installed could read the token.
         type: boolean
         default: false
+      cache:
+        description: >-
+          Whether to keep the CPAN modules that get installed for later runs.
+        type: boolean
+        default: true
 
 permissions:
   contents: read
+
+env:
+  # GitHub keeps what a pull request saves away from other branches. Not with these
+  # events though, which can run a pull request's code as if it were from the
+  # default branch.
+  USE_CACHE: ${{ inputs.cache && !contains(fromJSON('["pull_request_target", "workflow_run"]'), github.event_name) }}
 
 defaults:
   run:
@@ -106,6 +117,25 @@ jobs:
           }]')
           echo "targets=$targets" >> "$GITHUB_OUTPUT"
 
+      # Saved under the checksum of its contents, which is not known yet. So this
+      # looks for the newest one with the same identity.
+      - name: Identify the cached modules
+        id: cache
+        if: env.USE_CACHE == 'true'
+        working-directory: project/${{ inputs.directory }}
+        run: |
+          upt-cip2 cache --author --json |
+            jq -r '"path=" + .path, "prefix=cip2-modules-" + .identity + "-"' >> "$GITHUB_OUTPUT"
+
+      - name: Restore the cached modules
+        id: restore
+        if: env.USE_CACHE == 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.cache.outputs.path }}
+          key: ${{ steps.cache.outputs.prefix }}newest
+          restore-keys: ${{ steps.cache.outputs.prefix }}
+
       - name: Prepare the authoring environment
         working-directory: project/${{ inputs.directory }}
         run: upt-cip2 exec --author -- perl -V
@@ -118,6 +148,30 @@ jobs:
           echo "$built"
           jq -r '"archive=" + (.path | split("/") | last), "sha256=" + .sha256' \
             <<< "$built" >> "$GITHUB_OUTPUT"
+
+      # Also if something failed after they were installed, but only if they are not
+      # what was restored.
+      - name: Check for newly installed modules
+        id: installed
+        if: ${{ !cancelled() && steps.restore.outcome == 'success' }}
+        env:
+          CACHE: ${{ steps.cache.outputs.path }}
+          PREFIX: ${{ steps.cache.outputs.prefix }}
+          RESTORED: ${{ steps.restore.outputs.cache-matched-key }}
+        run: |
+          if [ -f "$CACHE" ]; then
+            key=$PREFIX$(sha256sum "$CACHE" | cut -d ' ' -f 1)
+            if [ "$key" != "$RESTORED" ]; then
+              echo "key=$key" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Save the installed modules
+        if: ${{ !cancelled() && steps.installed.outputs.key }}
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.cache.outputs.path }}
+          key: ${{ steps.installed.outputs.key }}
 
       - uses: actions/upload-artifact@v7
         with:
@@ -169,6 +223,25 @@ jobs:
           chmod +x "$RUNNER_TEMP/bin/upt-cip2"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
+      # Saved under the checksum of its contents, which is not known yet. So this
+      # looks for the newest one with the same identity.
+      - name: Identify the cached modules
+        id: cache
+        if: env.USE_CACHE == 'true'
+        working-directory: project/${{ inputs.directory }}
+        run: |
+          upt-cip2 cache "$TARGET" --json |
+            jq -r '"path=" + .path, "prefix=cip2-modules-" + .identity + "-"' >> "$GITHUB_OUTPUT"
+
+      - name: Restore the cached modules
+        id: restore
+        if: env.USE_CACHE == 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.cache.outputs.path }}
+          key: ${{ steps.cache.outputs.prefix }}newest
+          restore-keys: ${{ steps.cache.outputs.prefix }}
+
       - name: Prepare the environment
         working-directory: project/${{ inputs.directory }}
         run: |
@@ -187,6 +260,30 @@ jobs:
             pass=(--pass-env ALIEN_BUILD_GITHUB_TOKEN)
           fi
           upt-cip2 test "$TARGET" --archive "$RUNNER_TEMP/archive/$ARCHIVE" "${pass[@]}"
+
+      # Also if something failed after they were installed, but only if they are not
+      # what was restored.
+      - name: Check for newly installed modules
+        id: installed
+        if: ${{ !cancelled() && steps.restore.outcome == 'success' }}
+        env:
+          CACHE: ${{ steps.cache.outputs.path }}
+          PREFIX: ${{ steps.cache.outputs.prefix }}
+          RESTORED: ${{ steps.restore.outputs.cache-matched-key }}
+        run: |
+          if [ -f "$CACHE" ]; then
+            key=$PREFIX$(sha256sum "$CACHE" | cut -d ' ' -f 1)
+            if [ "$key" != "$RESTORED" ]; then
+              echo "key=$key" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Save the installed modules
+        if: ${{ !cancelled() && steps.installed.outputs.key }}
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.cache.outputs.path }}
+          key: ${{ steps.installed.outputs.key }}
 
   # The one check to require: its name does not depend on the targets. It always
   # runs, since a skipped check would count as a success.

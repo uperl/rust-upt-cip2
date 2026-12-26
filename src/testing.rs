@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::build::Archive;
+use crate::cache::{Cache, Dependencies};
 use crate::target::Target;
 use crate::{docker, environment, requirement};
 
@@ -91,13 +92,34 @@ impl Step {
 
 /// Test `archive` in the target's environment. The variables named by `pass_env`
 /// are passed on from our own environment, and are not kept in the target's.
-pub fn test(root: &Path, target: &Target, archive: &Archive, pass_env: &[String]) -> Result<()> {
-    let container = environment::ensure(root, target)?;
+pub fn test(
+    root: &Path,
+    target: &Target,
+    archive: &Archive,
+    pass_env: &[String],
+    cache: &Cache,
+) -> Result<()> {
+    let container = environment::ensure(root, target, cache)?;
+    // The second time, there are no modules left to discard.
+    while !attempt(root, target, archive, pass_env, cache, &container)? {}
+    Ok(())
+}
+
+/// Returns whether the test was completed. If not, all modules were discarded, and
+/// it has to start again.
+fn attempt(
+    root: &Path,
+    target: &Target,
+    archive: &Archive,
+    pass_env: &[String],
+    cache: &Cache,
+    container: &str,
+) -> Result<bool> {
     let unpacked = docker::capture_with_input(
         &[
             "exec",
             "--interactive",
-            &container,
+            container,
             "sh",
             "-c",
             UNPACK,
@@ -113,28 +135,30 @@ pub fn test(root: &Path, target: &Target, archive: &Archive, pass_env: &[String]
 
     let run = Run {
         target,
-        container: &container,
+        container,
+        modules: environment::dependencies(root, target, container, cache, pass_env)?,
         dir,
         dist: format!("{dir}/dist/{name}"),
         // Only the names. Docker reads the values from the environment, so that
         // they are not in its arguments, which other users can see.
         pass_env: pass_env.iter().map(|n| format!("--env={n}")).collect(),
     };
-    run.all().with_context(|| {
+    let completed = run.all().with_context(|| {
         format!(
             "to look into it, see {} in 'upt cip2 shell {}'",
             run.dist,
             target.option()
         )
     })?;
-    docker::capture(&["exec", &container, "rm", "-rf", dir])
+    docker::capture(&["exec", container, "rm", "-rf", dir])
         .context("removing the test directory")?;
-    Ok(())
+    Ok(completed)
 }
 
 struct Run<'a> {
     target: &'a Target,
     container: &'a str,
+    modules: Dependencies<'a>,
     dir: &'a str,
     /// The unpacked distribution.
     dist: String,
@@ -143,11 +167,14 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
-    fn all(&self) -> Result<()> {
+    /// Returns as [`attempt`] does.
+    fn all(&self) -> Result<bool> {
         let extra = self.target.cpan.iter().map(|m| (m.clone(), Vec::new()));
         self.install("configured CPAN modules", extra.collect())?;
 
+        let mut names = self.target.cpan.clone();
         let required = self.upt_json("pre-configure")?.requirements();
+        names.extend(required.keys().cloned());
         self.check_perl(&required)?;
         if self.target.install_dependencies {
             self.install("configure dependencies", required)?;
@@ -155,9 +182,16 @@ impl Run<'_> {
         self.announce("configuring");
         let required = self.upt_json("configure")?.requirements();
         self.check_perl(&required)?;
+        names.extend(required.keys().cloned());
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        if self.modules.discard_unless_required(&names)? {
+            return Ok(false);
+        }
         if self.target.install_dependencies {
             self.install("dependencies", required)?;
         }
+        // Before anything that is being tested runs.
+        self.modules.save();
         for (what, step) in [("building", "build"), ("testing", "test")] {
             self.announce(what);
             self.run(&["upt", "dist", step])
@@ -168,7 +202,7 @@ impl Run<'_> {
             self.run(&hook.argv())
                 .with_context(|| format!("post_test hook {hook} failed"))?;
         }
-        Ok(())
+        Ok(true)
     }
 
     fn announce(&self, what: &str) {
@@ -235,6 +269,8 @@ impl Run<'_> {
         command.extend(["upt", "cpan", "install", "--no-test", "--"]);
         command.extend(missing.iter().map(String::as_str));
         docker::run(&command).with_context(|| format!("installing {what} failed"))?;
+
+        self.modules.requested(&missing)?;
 
         // The newest release need not be one that a requirement allows.
         let missing = self.unmet(&required)?;

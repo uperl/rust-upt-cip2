@@ -8,6 +8,7 @@ use std::path::{Component, Path};
 
 use anyhow::{Context, Result, bail};
 
+use crate::cache::{Cache, Dependencies, Entry};
 use crate::config::Arch;
 use crate::docker::{self, Container};
 use crate::image::{self, Recipe, UPT_VERSION};
@@ -32,8 +33,7 @@ struct Spec {
 
 impl Spec {
     fn new(root: &str, target: &Target) -> Result<Self> {
-        let arch = target.arch.map_or_else(docker::native_arch, Ok)?;
-        let recipe = Recipe::new(target, arch)?;
+        let recipe = recipe(target)?;
         // Quoted as a CSV field, since a path may contain commas.
         let source = format!("source={root}").replace('"', "\"\"");
         let mut options = vec![
@@ -42,7 +42,7 @@ impl Spec {
             format!("--mount=type=bind,\"{source}\",target={WORK}"),
             format!("--workdir={WORK}"),
         ];
-        if arch == Arch::I686 {
+        if recipe.arch == Arch::I686 {
             // Docker's default seccomp profile blocks socketcall(2), which
             // 32-bit glibc uses for all networking.
             options.push("--security-opt=seccomp=unconfined".to_string());
@@ -61,6 +61,11 @@ impl Spec {
     }
 }
 
+fn recipe(target: &Target) -> Result<Recipe> {
+    let arch = target.arch.map_or_else(docker::native_arch, Ok)?;
+    Recipe::new(target, arch)
+}
+
 /// The project's identity, and its path on the host.
 fn root_str(root: &Path) -> Result<&str> {
     root.to_str()
@@ -72,8 +77,9 @@ fn find(root: &str, id: &str) -> Result<Option<Container>> {
     Ok(found.into_iter().next())
 }
 
-/// The running container for a target, created or restarted as needed.
-pub fn ensure(root: &Path, target: &Target) -> Result<String> {
+/// The running container for a target, created or restarted as needed. A new one
+/// starts with the modules in the cache.
+pub fn ensure(root: &Path, target: &Target, cache: &Cache) -> Result<String> {
     let root = root_str(root)?;
     let spec = Spec::new(root, target)?;
     let digest = spec.digest();
@@ -121,12 +127,35 @@ pub fn ensure(root: &Path, target: &Target) -> Result<String> {
 
     let id = docker::capture(&args)
         .with_context(|| format!("creating the environment for '{}'", target.id))?;
-    if let Err(err) = docker::capture(&["start", &id]) {
+    let started = docker::capture(&["start", &id])
+        .and_then(|_| Dependencies::create(cache, root, target, &spec.recipe, &id));
+    if let Err(err) = started {
         // By id, so this can only be the container just created.
         let _ = docker::capture(&["rm", "--force", &id]);
         return Err(err.context(format!("starting the environment for '{}'", target.id)));
     }
     Ok(id)
+}
+
+/// The modules in a target's container, before CIP2 installs more. `pass_env` has
+/// the variables that this will be done with.
+pub fn dependencies<'a>(
+    root: &Path,
+    target: &'a Target,
+    container: &'a str,
+    cache: &Cache,
+    pass_env: &[String],
+) -> Result<Dependencies<'a>> {
+    let recipe = recipe(target)?;
+    Dependencies::open(cache, root_str(root)?, target, &recipe, container, pass_env)
+}
+
+/// Where a target's modules are cached. This depends on its image, which is
+/// prepared if necessary.
+pub fn cache_entry(root: &Path, target: &Target, cache: &Cache) -> Result<Option<Entry>> {
+    let recipe = recipe(target)?;
+    let base = docker::image_label(&recipe.prepare()?, image::BASE)?;
+    cache.entry(root_str(root)?, target, &recipe, &base)
 }
 
 fn container_name(root: &str, id: &str) -> String {
@@ -140,14 +169,14 @@ fn container_name(root: &str, id: &str) -> String {
 
 /// Run a command in the target's environment, in the directory matching the
 /// current one, and return its exit status.
-pub fn exec(root: &Path, target: &Target, command: &[String]) -> Result<u8> {
-    let container = ensure(root, target)?;
+pub fn exec(root: &Path, target: &Target, cache: &Cache, command: &[String]) -> Result<u8> {
+    let container = ensure(root, target, cache)?;
     attach(root, &container, command)
 }
 
 /// Run an interactive shell in the target's environment.
-pub fn shell(root: &Path, target: &Target, shell: &str) -> Result<u8> {
-    let container = ensure(root, target)?;
+pub fn shell(root: &Path, target: &Target, cache: &Cache, shell: &str) -> Result<u8> {
+    let container = ensure(root, target, cache)?;
     let probe = r#"command -v -- "$1""#;
     if !docker::succeeds(&["exec", &container, "sh", "-c", probe, "sh", shell])? {
         bail!(
@@ -236,6 +265,36 @@ pub fn stop(root: &Path, id: Option<&str>) -> Result<()> {
         }
     };
     remove(&container)
+}
+
+/// Remove one environment, if there is one, and its cache. With no `id`, the
+/// project's only one.
+pub fn clean(root: &Path, id: Option<&str>, cache: &Cache) -> Result<()> {
+    let project = root_str(root)?;
+    let only;
+    let id = match id {
+        Some(id) => id,
+        None => {
+            let all = docker::containers(&[(PROJECT, project)])?;
+            let [container] = &all[..] else {
+                bail!(
+                    "this project has {} environments; select one, or use clean-all",
+                    all.len()
+                );
+            };
+            only = docker::label(&container.id, TARGET)?;
+            &only
+        }
+    };
+    // The cache first: this checks the name.
+    cache.clean(project, Some(id))?;
+    find(project, id)?.map_or(Ok(()), |container| remove(&container))
+}
+
+/// Remove every environment of this project, and its caches.
+pub fn clean_all(root: &Path, cache: &Cache) -> Result<()> {
+    stop_all(root)?;
+    cache.clean(root_str(root)?, None)
 }
 
 /// Remove every environment of this project.
