@@ -1,5 +1,6 @@
 //! `upt-cip2` — CI Perl Mark II, also available as `upt cip2`.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -23,12 +24,14 @@ mod project;
 mod requirement;
 mod target;
 mod testing;
+mod toolchain;
 
 use build::Archive;
 use cache::Cache;
 use perl::Selector;
 use project::{Location, Project};
 use target::Target;
+use toolchain::Tool;
 
 /// Develop and test Perl distributions across Perl versions and configurations
 #[derive(Parser)]
@@ -254,10 +257,22 @@ fn run(cli: Cli) -> Result<u8> {
         Command::Matrix { json } => matrix(&project, json)?,
         Command::Show { selection, json } => {
             let target = selection.select(&project)?;
+            // Without Docker, the rest is still worth showing.
+            let installed = environment::toolchains(&project.root, &target).unwrap_or_default();
             if json {
-                to_json(&target)?
+                #[derive(Serialize)]
+                struct Shown {
+                    #[serde(flatten)]
+                    target: Target,
+                    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+                    installed_toolchains: BTreeMap<Tool, String>,
+                }
+                to_json(&Shown {
+                    target,
+                    installed_toolchains: installed,
+                })?
             } else {
-                describe(&target)?
+                describe(&target, &installed)?
             }
         }
         Command::Build {
@@ -352,9 +367,6 @@ fn test(
     pass_env: &[String],
     cache: &Cache,
 ) -> Result<u8> {
-    for name in pass_env {
-        target::check_passed_env(name).context("--pass-env")?;
-    }
     let targets = if all {
         configured(project)?
     } else if selection.author {
@@ -362,6 +374,9 @@ fn test(
     } else {
         vec![selection.select(project)?]
     };
+    for name in pass_env {
+        target::check_passed_env_for(&targets, name).context("--pass-env")?;
+    }
 
     // Deleted when it goes out of scope, after the last test.
     let built;
@@ -446,10 +461,14 @@ fn status(project: &Project) -> Result<String> {
     let width = all.iter().map(|s| s.target.len()).max().unwrap_or(0);
     let mut out = String::new();
     for env in &all {
+        let mut state = env.state.clone();
+        if !env.toolchains.is_empty() {
+            state = format!("{}  {state}", env.toolchains);
+        }
         writeln!(
             out,
-            "{:width$}  perl {:8} upt {:8} {}",
-            env.target, env.perl, env.upt, env.state
+            "{:width$}  perl {:8} upt {:8} {state}",
+            env.target, env.perl, env.upt
         )?;
     }
     Ok(out)
@@ -502,7 +521,7 @@ fn matrix(project: &Project, json: bool) -> Result<String> {
     Ok(out)
 }
 
-fn describe(target: &Target) -> Result<String> {
+fn describe(target: &Target, installed: &BTreeMap<Tool, String>) -> Result<String> {
     let mut out = String::new();
     let mut field = |name: &str, value: String| {
         if !value.is_empty() {
@@ -529,6 +548,8 @@ fn describe(target: &Target) -> Result<String> {
     );
     field("packages", target.packages.join(" "));
     field("cpan", target.cpan.join(" "));
+    field("toolchains", target.toolchains.to_string());
+    field("installed", environment::list(installed));
     field(
         "cpan mirror",
         target.cpan_mirror.clone().unwrap_or_default(),

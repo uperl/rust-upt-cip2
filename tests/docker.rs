@@ -1,7 +1,7 @@
 //! Tests that create real containers. They need Docker, network access and,
 //! the first time, several minutes to pull images, so they run only on request:
 //!
-//!     cargo test --test docker -- --ignored
+//!     cargo test -- --ignored
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -1344,6 +1344,134 @@ fn modules_are_not_saved_while_another_command_could_change_them() {
     }
     let (ok, err) = test_with(&project, &[]);
     assert!(ok && err.contains("cached the modules in"), "{err}");
+}
+
+/// Compiles and runs a program with each toolchain, in a new directory. Both a
+/// `rust-toolchain.toml` and a `go.mod` ask for a version that is not there.
+const COMPILE: &str = r#"
+set -e
+cd "$(mktemp -d)"
+export ZIG_GLOBAL_CACHE_DIR=$PWD/zig-cache
+printf '[toolchain]\nchannel = "1.70.0"\n' > rust-toolchain.toml
+printf 'fn main() {\n    println!("rust works");\n}\n' > a.rs
+rustc a.rs
+./a
+cargo --version
+rustfmt --check a.rs
+printf 'module a\ngo 1.20\ntoolchain go1.99.0\n' > go.mod
+printf 'package main\nfunc main() { println("go works") }\n' > a.go
+go run . 2>&1
+echo 'int puts(const char *); int main(void) { return puts("zig works") < 0; }' > a.c
+zig cc -o z a.c
+./z
+for tool in rustc go zig; do command -v "$tool"; done
+"#;
+
+fn compile(project: &Project, target: &[&str]) {
+    let args = [&["exec"], target, &["--", "sh", "-c", COMPILE]].concat();
+    let out = project.ok(&args);
+    for want in [
+        "rust works",
+        "cargo 1.85.1 ",
+        "go works",
+        "zig works",
+        "/home/cip/.cargo/bin/rustc\n/opt/cip2/go/bin/go\n/opt/cip2/zig/zig",
+    ] {
+        assert!(out.contains(want), "{want}: {out}");
+    }
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn toolchains_compile_in_the_test_and_authoring_environments() {
+    let toolchains = "rust = '1.85.1'\ngo = '1.26'\nzig = '0.14.1'";
+    let hook = "['sh', '-c', 'go version; rustc --version; zig version']";
+    let project = testable(
+        "toolchains",
+        &format!(
+            "[build.toolchains]\n{toolchains}\n[test.toolchains]\n{toolchains}\n{PLAIN}\n\
+             [hooks]\npre_build = [{hook}]\npost_test = [{hook}]"
+        ),
+        "ok 1;",
+    );
+    // The distribution's own configuration can use them, so its prerequisites can.
+    let makefile = std::fs::read_to_string(project.0.join("Makefile.PL")).unwrap();
+    let makefile = format!("system('go', 'version') and die;\n{makefile}");
+    std::fs::write(project.0.join("Makefile.PL"), makefile).unwrap();
+
+    let shown = project.ok(&["show"]);
+    assert!(
+        shown.contains("go 1.26, rust 1.85.1, zig 0.14.1"),
+        "{shown}"
+    );
+    assert!(!shown.contains("installed:"), "{shown}");
+    let (ok, err) = test_with(&project, &[]);
+    assert!(ok, "{err}");
+    // Once for both environments, which have the same version then.
+    assert_eq!(
+        err.matches("upt-cip2: go 1.26 is 1.26.").count(),
+        2,
+        "{err}"
+    );
+    for id in ["author", "perl-5.44.0"] {
+        assert!(
+            err.contains(&format!("upt-cip2: {id}: with go 1.26.")),
+            "{err}"
+        );
+    }
+    compile(&project, &[]);
+    compile(&project, &["--author"]);
+
+    // What is installed, also for one that was asked for by series.
+    for shown in [project.ok(&["show"]), project.ok(&["status"])] {
+        assert!(shown.contains("rust 1.85.1, zig 0.14.1"), "{shown}");
+        assert!(shown.contains("go 1.26."), "{shown}");
+    }
+    let json: serde_json::Value = serde_json::from_str(&project.ok(&["show", "--json"])).unwrap();
+    assert_eq!(json["toolchains"]["go"], "1.26");
+    let installed = json["installed_toolchains"]["go"].as_str().unwrap();
+    assert!(installed.starts_with("1.26."), "{json}");
+
+    // The environment keeps them, and refuses to be used for others.
+    let (ok, again) = test_with(&project, &[]);
+    assert!(ok && !again.contains("go 1.26 is"), "{again}");
+    project.configure(&format!("[test.toolchains]\ngo = '1.25'\n{PLAIN}"));
+    let err = project.fails(&["exec", "--", "true"]);
+    assert!(err.contains("different configuration"), "{err}");
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn toolchains_are_native_in_a_32_bit_environment() {
+    let _tag = BaseTag::new("5.44.0-debug32", DEBUG32);
+    let project = Project::new(
+        "toolchains32",
+        "[profile.x]\nperl = '5.44.0'\narch = 'i686'\ndebug = true\n\
+         toolchains = { rust = '1.85.1', go = '1.26', zig = '0.14.1' }",
+    );
+    compile(&project, &[]);
+    let out = project.ok(&["exec", "--", "sh", "-c", "go version; rustc -vV; zig env"]);
+    assert!(out.contains("linux/386"), "{out}");
+    assert!(out.contains("host: i686-unknown-linux-gnu"), "{out}");
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn a_toolchain_that_does_not_exist_leaves_nothing_behind() {
+    for (toolchain, want) in [
+        ("go = '1.26.999'", "there is no Go release for '1.26.999'"),
+        ("zig = '0.14.99'", "there is no Zig release for '0.14.99'"),
+        ("rust = '1.85.99'", "docker build failed"),
+        ("rust = '1.999'", "there may be no Rust release for '1.999'"),
+    ] {
+        let project = Project::new(
+            "no-toolchain",
+            &format!("[test.toolchains]\n{toolchain}\n{PLAIN}"),
+        );
+        let err = project.fails(&["exec", "--", "true"]);
+        assert!(err.contains(want), "{err}");
+        assert_eq!(project.ok(&["status"]), "");
+    }
 }
 
 #[test]

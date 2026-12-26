@@ -3,7 +3,10 @@
 //! Perls currently come from the prebuilt `plicease/ciperl` images. What is
 //! specific to them is confined to [`Recipe::new`] and [`ciperl_tag`], so that
 //! UPT-provisioned Perls can replace them. On top of that base, the prepared
-//! image adds UPT and the target's system packages.
+//! image adds UPT, the target's system packages and its toolchains.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
@@ -12,6 +15,7 @@ use crate::config::Arch;
 use crate::docker;
 use crate::perl::Selector;
 use crate::target::{PerlTarget, Target};
+use crate::toolchain::{self, Resolved, Toolchains};
 
 /// The UPT release installed in every container.
 pub const UPT_VERSION: &str = "0.1.7";
@@ -53,6 +57,9 @@ pub struct Recipe {
     packages: Vec<String>,
     cpan_mirror: Option<String>,
     dist_zilla: bool,
+    toolchains: Toolchains,
+    /// Those, after [`Recipe::resolve`].
+    resolved: Option<Vec<Resolved>>,
 }
 
 impl Recipe {
@@ -71,15 +78,67 @@ impl Recipe {
             packages: target.packages.clone(),
             cpan_mirror: target.cpan_mirror.clone(),
             dist_zilla: target.dist_zilla,
+            toolchains: target.toolchains.clone(),
+            resolved: None,
         })
+    }
+
+    /// Find out which versions of the toolchains to install, unless this was done
+    /// already. That needs the network if there are any.
+    pub fn resolve(&mut self) -> Result<&[Resolved]> {
+        let resolved = match self.resolved.take() {
+            Some(resolved) => resolved,
+            None => self
+                .toolchains
+                .resolve(self.arch, |url| self.fetch(url))
+                .context("choosing toolchains")?,
+        };
+        Ok(self.resolved.insert(resolved))
+    }
+
+    /// Get the text at a URL. Within a command, it does not change.
+    fn fetch(&self, url: &str) -> Result<String> {
+        static FETCHED: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+        let mut fetched = FETCHED.lock().expect("no other thread panicked");
+        if let Some(text) = fetched.get(url) {
+            return Ok(text.clone());
+        }
+        let base = docker::pin(&self.base, self.platform)?;
+        let platform = format!("--platform={}", self.platform);
+        let mut args = vec!["run", "--rm", &platform];
+        if self.arch == Arch::I686 {
+            // As in `environment`, for its networking.
+            args.push("--security-opt=seccomp=unconfined");
+        }
+        args.extend([&*base, "curl", "--fail", "--silent", "--show-error"]);
+        args.extend(["--location", "--proto", "=https", "--retry", "3"]);
+        args.extend(["--max-time", "60", url]);
+        let text = docker::capture(&args).with_context(|| format!("downloading {url}"))?;
+        fetched.insert(url.to_string(), text.clone());
+        Ok(text)
     }
 
     /// The prepared image's name, which changes whenever the recipe does. The
     /// expected Perl is part of it: the base is named by selector, and the
-    /// release a selector means can change.
-    pub fn image(&self) -> String {
-        let hash = digest(&[self.platform, &self.expected, &self.dockerfile(&self.base)]);
-        format!("upt-cip2:{}", &hash[..16])
+    /// release a selector means can change. Fails unless [`Recipe::resolve`] was
+    /// called.
+    pub fn image(&self) -> Result<String> {
+        let dockerfile = self.dockerfile(&self.base)?;
+        let hash = digest(&[self.platform, &self.expected, &dockerfile]);
+        Ok(format!("upt-cip2:{}", &hash[..16]))
+    }
+
+    /// Identifies the recipe as it is configured, whatever its toolchains are now.
+    pub fn configuration(&self) -> Result<String> {
+        let plain = Recipe {
+            resolved: Some(Vec::new()),
+            ..self.clone()
+        };
+        let image = plain.image()?;
+        if self.toolchains.is_empty() {
+            return Ok(image);
+        }
+        Ok(digest(&[&image, &self.toolchains.to_string()]))
     }
 
     /// Where UPT installs modules. With Dist::Zilla, they are for Dist::Zilla
@@ -96,7 +155,7 @@ impl Recipe {
     /// Build the image unless it already exists, and return its immutable ID.
     /// The result still has to pass [`Recipe::check`].
     pub fn prepare(&self) -> Result<String> {
-        let image = self.image();
+        let image = self.image()?;
         if let Some(id) = docker::image_id(&image)? {
             return Ok(id);
         }
@@ -119,7 +178,7 @@ impl Recipe {
         compare(&probed, &self.expected).with_context(|| format!("{} is unsuitable", self.base))?;
 
         eprintln!("upt-cip2: preparing the image");
-        let built = docker::build(&image, self.platform, &self.dockerfile(&base));
+        let built = docker::build(&image, self.platform, &self.dockerfile(&base)?);
         match (docker::image_id(&image)?, built) {
             // Another command may have finished building the same image, which
             // makes this one fail to name its own. The name identifies the
@@ -147,10 +206,29 @@ impl Recipe {
         if upt != format!("upt {UPT_VERSION}") {
             bail!("the container has {upt}, not upt {UPT_VERSION}");
         }
-        compare(upt_perl, &self.expected).context("the Perl that UPT uses is wrong")
+        compare(upt_perl, &self.expected).context("the Perl that UPT uses is wrong")?;
+
+        let toolchains = self.resolved.as_deref().unwrap_or_default();
+        if toolchains.is_empty() {
+            return Ok(());
+        }
+        let (script, expected) = toolchain::check(toolchains, self.arch);
+        let last = args.len() - 3;
+        args.truncate(last);
+        args.push(&script);
+        let output = docker::capture(&args)
+            .context("a toolchain does not work in the target's environment")?;
+        if output.lines().ne(expected.iter()) {
+            bail!("the target's environment has toolchains {output:?}, not {expected:?}");
+        }
+        Ok(())
     }
 
-    fn dockerfile(&self, base: &str) -> String {
+    fn dockerfile(&self, base: &str) -> Result<String> {
+        let toolchains = self
+            .resolved
+            .as_deref()
+            .context("the toolchains are not resolved yet")?;
         let platform = self.platform;
         let offline = self.arch == Arch::I686 && !self.packages.is_empty();
         let mut text = if offline {
@@ -172,6 +250,7 @@ RUN echo "{sha256}  /tmp/upt.tar.gz" | sha256sum --check && tar -xzf /tmp/upt.ta
             text += "RUN [\"apt-get\", \"update\"]\n";
             text += &self.install_packages(&["apt-get"]);
         }
+        text += &toolchain::copy(toolchains);
         let local_lib = self.local_lib();
         let bin = if self.dist_zilla {
             format!("{DIST_ZILLA}/bin:")
@@ -189,17 +268,23 @@ RUN echo "{sha256}  /tmp/upt.tar.gz" | sha256sum --check && tar -xzf /tmp/upt.ta
         let cpan = self.cpan_mirror.as_ref().map_or_else(String::new, |url| {
             format!(r#" '[cpan]' 'source = "mirror"' 'mirror-base-url = "{url}"'"#)
         });
-        // Every variable set here is in `target::PROVISIONED_ENV`.
+        let path = toolchain::path(toolchains);
+        let env = toolchain::env(toolchains);
+        // Every variable set here is in `target::PROVISIONED_ENV`, or reserved by a
+        // toolchain.
         text += &format!(
             r#"LABEL {BASE}={base}
 USER cip
 RUN mkdir -p {local_lib} ~/.config/upt && printf '%s\n' '[perl]' 'default = "target"' '[perl.target]' 'install-base = "{local_lib}"' 'lib = {lib}'{cpan} > ~/.config/upt/config.toml
-ENV PATH={local_lib}/bin:{bin}$PATH PERL5LIB={perl5lib} PERL_MM_OPT=INSTALL_BASE={local_lib} PERL_MB_OPT="--install_base {local_lib}"
+ENV PATH={local_lib}/bin:{bin}{path}$PATH PERL5LIB={perl5lib} PERL_MM_OPT=INSTALL_BASE={local_lib} PERL_MB_OPT="--install_base {local_lib}"{env}
 "#
         );
         // Each stage's platform is fixed on purpose. This has to come first; the
         // legacy builder takes it for a comment.
-        format!("# check=skip=FromPlatformFlagConstDisallowed\n{text}")
+        let stage = toolchain::stage(toolchains, self.arch)?;
+        Ok(format!(
+            "# check=skip=FromPlatformFlagConstDisallowed\n{stage}{text}"
+        ))
     }
 
     /// The start of a 32-bit image, with its packages downloaded and not yet
@@ -312,6 +397,17 @@ mod tests {
         target::expand(&config).unwrap().remove(0)
     }
 
+    /// Without the network, so any toolchains must be exact.
+    fn recipe(target: &Target, arch: Arch) -> Recipe {
+        let mut recipe = Recipe::new(target, arch).unwrap();
+        let resolved = recipe
+            .toolchains
+            .resolve(arch, |url| bail!("no index at {url}"))
+            .unwrap();
+        recipe.resolved = Some(resolved);
+        recipe
+    }
+
     fn base(profile: &str, arch: Arch) -> Result<String> {
         Recipe::new(&target(profile), arch).map(|recipe| recipe.base)
     }
@@ -368,32 +464,58 @@ mod tests {
         let old = target("perl = '5.44'");
         let mut new = old.clone();
         new.perl.release.patch += 1;
-        let old = Recipe::new(&old, Arch::X86_64).unwrap();
-        let new = Recipe::new(&new, Arch::X86_64).unwrap();
+        let old = recipe(&old, Arch::X86_64);
+        let new = recipe(&new, Arch::X86_64);
         assert_eq!(old.base, new.base);
-        assert_ne!(old.image(), new.image());
+        assert_ne!(old.image().unwrap(), new.image().unwrap());
     }
 
     #[test]
     fn packages_change_the_image_and_do_not_reach_a_shell() {
-        let plain = Recipe::new(&target("perl = '5.40'"), Arch::X86_64).unwrap();
+        let plain = recipe(&target("perl = '5.40'"), Arch::X86_64);
         let odd = "perl = '5.40'\npackages = [\"a\\nRUN evil\", \"$(b)\"]";
-        let odd = Recipe::new(&target(odd), Arch::X86_64).unwrap();
-        assert_ne!(plain.image(), odd.image());
-        let dockerfile = odd.dockerfile("base");
+        let odd = recipe(&target(odd), Arch::X86_64);
+        assert_ne!(plain.image().unwrap(), odd.image().unwrap());
+        let dockerfile = odd.dockerfile("base").unwrap();
         assert!(dockerfile.contains(r#""--","a\nRUN evil","$(b)"]"#));
     }
 
     #[test]
+    fn a_toolchains_version_changes_the_image_and_its_selector_the_configuration() {
+        let recipe = |toolchain: &str, resolved: &str| {
+            let with =
+                |version: &str| target(&format!("perl = '5.40'\ntoolchains.rust = '{version}'"));
+            let mut found = recipe(&with(resolved), Arch::X86_64);
+            found.toolchains = with(toolchain).toolchains;
+            found
+        };
+        let old = recipe("stable", "1.85.0");
+        let new = recipe("stable", "1.85.1");
+        let exact = recipe("1.85.1", "1.85.1");
+        assert_ne!(old.image().unwrap(), new.image().unwrap());
+        assert_eq!(new.image().unwrap(), exact.image().unwrap());
+        let of = |recipe: &Recipe| recipe.configuration().unwrap();
+        assert_eq!(of(&old), of(&new));
+        assert_ne!(of(&new), of(&exact));
+
+        // Without the network, there is a configuration but no image.
+        let target = target("perl = '5.40'\ntoolchains.rust = 'stable'");
+        let unresolved = Recipe::new(&target, Arch::X86_64).unwrap();
+        assert_eq!(of(&unresolved), of(&old));
+        assert!(unresolved.image().is_err());
+    }
+
+    #[test]
     fn nothing_uses_the_network_in_a_32_bit_stage() {
-        let target = target("perl = '5.40'\npackages = ['zsh']");
-        let dockerfile = Recipe::new(&target, Arch::I686).unwrap().dockerfile("base");
+        let target = target("perl = '5.40'\npackages = ['zsh']\ntoolchains.rust = '1.85.1'");
+        let dockerfile = recipe(&target, Arch::I686).dockerfile("base").unwrap();
         let mut stage = "";
         for line in dockerfile.lines() {
             if line.starts_with("FROM ") {
                 stage = line;
             } else if !stage.starts_with("FROM --platform=linux/amd64 ") {
-                let online = line.contains("apt-get") && !line.contains("--no-download");
+                let online = line.contains("apt-get") && !line.contains("--no-download")
+                    || line.contains("rustup-init");
                 assert!(!online, "{stage}: {line}");
             }
         }

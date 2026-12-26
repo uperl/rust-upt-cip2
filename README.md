@@ -70,6 +70,52 @@ Commands run as the container's `cip` user, whose user ID is 1000. If yours
 differs, they may not be able to write to the project. `i686` containers run
 without Docker's seccomp filter, which would block their networking.
 
+## Toolchains
+
+A distribution that needs a compiler newer than the one in Debian, or one that Debian
+does not have, can use Rust, Go and Zig from upstream:
+
+```toml
+[test.toolchains]               # for every target
+rust = "stable"
+go = "1.26"
+
+[build.toolchains]              # for the authoring environment
+zig = "0.14.1"
+
+[profile.rust-nightly]
+perl = "5.44"
+toolchains.rust = "nightly"     # and Go 1.26, as for every target
+```
+
+| | Newest | Series | Exact |
+|---|---|---|---|
+| `rust` | `stable`, `beta`, `nightly` | `1.85` | `1.85.1`, `nightly-2026-12-01` |
+| `go` | `stable` | `1.26` | `1.26.3`, `1.28rc1` |
+| `zig` | `stable`, `master` | | `0.14.1` |
+
+They work on `x86_64` and `i686`, if upstream has that version for it. A toolchain
+that is not available is an error; nothing else is used instead. They come before
+system packages in `PATH`, and are there for prerequisites, hooks, tests and shells.
+Rust has `rustc`, `cargo`, `rustfmt` and `rustup`, which can add more.
+
+CIP2 finds out what `stable`, or any selector that is not exact, means when it creates
+an environment, which needs the network. The environment keeps that version until
+`stop`; the next one gets the newest again. `upt cip2 status` and `show` have the
+versions that are installed. A new version also means other
+[cached modules](#cached-modules), so with `nightly` or `master` expect to start
+without any often. An exact release stays the same, except that Zig does not keep
+builds of `master`.
+
+Go and Zig are verified with the checksums in their release indexes, and Rust by
+`rustup`, a fixed release of which CIP2 verifies. `GOTOOLCHAIN` and `RUSTUP_TOOLCHAIN`
+are set, so that a `go.mod` or `rust-toolchain.toml` cannot replace the version being
+tested. A target's `env` and `--pass-env` cannot set those, nor `GOROOT`,
+`RUSTUP_HOME` and `CARGO_HOME`, if it has that toolchain.
+
+Toolchains are part of the image for each Perl, and need several hundred megabytes in
+each. `docker image prune` does not remove these images, as they have names.
+
 ## Cached modules
 
 `build` and `test` save the CPAN modules that they install, with everything that
@@ -87,6 +133,7 @@ environment. It is used only if all of these are the same:
   package in it, and the version of UPT
 * `packages`, `cpan`, `cpan.mirror`, `env` and `install_dependencies`, and for the
   authoring environment, `hooks.pre_build`
+* the toolchains, both as configured and their exact versions
 
 So give a profile that tests an Alien with the system's library, using
 `env.ALIEN_INSTALL_TYPE = "system"`, a name of its own, and it never sees a library
@@ -261,6 +308,9 @@ install_dependencies = true     # the default
 packages = ["libffi-dev"]       # system packages for every target
 cpan = ["version"]              # extra CPAN modules for every target
 
+[test.toolchains]               # also: [build.toolchains]
+rust = "stable"                 # also: go, zig
+
 [matrix]
 perl = ["5.8.4", "5.38", "5.40"]
 
@@ -271,6 +321,7 @@ arch = "i686"
 env.MY_VARIABLE = "1"
 packages = ["libzmq5"]          # added to those in [test]
 cpan = ["Capture::Tiny"]        # added to those in [test]
+toolchains.rust = "nightly"     # instead of the one in [test.toolchains]
 post_test = [["prove", "-v", "xt/example.t"]]
 
 [hooks]
@@ -283,7 +334,7 @@ post_test = [{ shell = "bash", script = "ls blib | wc -l" }]
   with `perl-`. Profiles do not multiply the matrix.
 * `build.type` is detected from `dist.ini`, `Build.PL` or `Makefile.PL`, in that
   order, when omitted. `build.perl` defaults to the latest stable series.
-* `test.packages` and `test.cpan` apply to every target, including any Perl given
+* `test.packages`, `test.cpan` and `test.toolchains` apply to every target, including any Perl given
   with `--perl`, but not to the authoring environment. A profile's own come after
   them.
 * `cpan.mirror` is where every environment, including the authoring one, gets
@@ -315,7 +366,7 @@ needs no network. For a series CIP2 does not know, give an exact release.
 containers need Docker and network access:
 
 ```sh
-cargo test --test docker -- --ignored
+cargo test -- --ignored
 ```
 
 CI does not run those. It does test the distribution in `examples/sample` in real

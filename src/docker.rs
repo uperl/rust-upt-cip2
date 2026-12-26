@@ -187,6 +187,11 @@ pub fn label(container: &str, name: &str) -> Result<String> {
     capture(&["container", "inspect", "--format", &format, container])
 }
 
+/// The ID of the image that a container was made from.
+pub fn image_of(container: &str) -> Result<String> {
+    capture(&["container", "inspect", "--format", "{{.Image}}", container])
+}
+
 /// The label of an image, which containers made from it have too.
 pub fn image_label(image: &str, name: &str) -> Result<String> {
     let format = format!("{{{{index .Config.Labels {name:?}}}}}");

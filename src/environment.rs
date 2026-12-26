@@ -3,6 +3,7 @@
 //! Docker holds all the state. Each container is labelled with the project and
 //! target it belongs to and a digest of the configuration it was created from.
 
+use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::path::{Component, Path};
 
@@ -14,12 +15,16 @@ use crate::docker::{self, Container};
 use crate::image::{self, Recipe, UPT_VERSION};
 use crate::lock::{Run, Session};
 use crate::target::Target;
+use crate::toolchain::Tool;
 
 const PROJECT: &str = "org.uperl.cip2.project";
 const TARGET: &str = "org.uperl.cip2.target";
 const CONFIG: &str = "org.uperl.cip2.config";
 const PERL: &str = "org.uperl.cip2.perl";
-const IMAGE: &str = "org.uperl.cip2.image";
+/// The name of the image, which depends on the versions of its toolchains.
+pub const IMAGE: &str = "org.uperl.cip2.image";
+/// Those versions, as JSON.
+const TOOLCHAINS: &str = "org.uperl.cip2.toolchains";
 const UPT: &str = "org.uperl.cip2.upt";
 
 /// Where the project is mounted.
@@ -54,11 +59,13 @@ impl Spec {
         Ok(Spec { recipe, options })
     }
 
-    fn digest(&self) -> String {
-        let image = self.recipe.image();
-        let mut parts = vec![image.as_str()];
+    /// Changes with the configuration, but not if a selector for a toolchain means a
+    /// newer version than it did.
+    fn digest(&self) -> Result<String> {
+        let recipe = self.recipe.configuration()?;
+        let mut parts = vec![recipe.as_str()];
         parts.extend(self.options.iter().map(String::as_str));
-        image::digest(&parts)
+        Ok(image::digest(&parts))
     }
 }
 
@@ -83,8 +90,8 @@ fn find(root: &str, id: &str) -> Result<Option<Container>> {
 /// [`Session`].
 pub fn ensure(root: &Path, target: &Target, cache: &Cache) -> Result<String> {
     let root = root_str(root)?;
-    let spec = Spec::new(root, target)?;
-    let digest = spec.digest();
+    let mut spec = Spec::new(root, target)?;
+    let digest = spec.digest()?;
 
     if let Some(container) = find(root, &target.id)? {
         if docker::label(&container.id, CONFIG)? != digest {
@@ -105,6 +112,13 @@ pub fn ensure(root: &Path, target: &Target, cache: &Cache) -> Result<String> {
 
     // Checked before the container exists, and created from the same image ID,
     // so that no environment is ever left behind unchecked.
+    let toolchains: BTreeMap<_, _> = spec
+        .recipe
+        .resolve()?
+        .iter()
+        .map(|found| (found.tool, found.version.as_str()))
+        .collect();
+    let toolchains = serde_json::to_string(&toolchains)?;
     let image = spec
         .recipe
         .prepare()
@@ -119,7 +133,8 @@ pub fn ensure(root: &Path, target: &Target, cache: &Cache) -> Result<String> {
         (TARGET, &target.id),
         (CONFIG, &digest),
         (PERL, &target.perl.release.to_string()),
-        (IMAGE, &spec.recipe.image()),
+        (IMAGE, &spec.recipe.image()?),
+        (TOOLCHAINS, &toolchains),
         (UPT, UPT_VERSION),
     ] {
         args.push(format!("--label={name}={value}"));
@@ -156,14 +171,55 @@ pub fn dependencies<'a>(
 ) -> Result<Dependencies<'a>> {
     let recipe = recipe(target)?;
     let root = root_str(root)?;
+    let toolchains = toolchains_in(container)?;
+    if !toolchains.is_empty() {
+        eprintln!("upt-cip2: {}: with {}", target.id, list(&toolchains));
+    }
     Dependencies::open(cache, root, target, &recipe, container, run, pass_env)
+}
+
+/// The versions of the toolchains in a container.
+fn toolchains_in(container: &str) -> Result<BTreeMap<Tool, String>> {
+    let versions = docker::label(container, TOOLCHAINS)?;
+    if versions.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    serde_json::from_str(&versions).context("reading the versions of the toolchains")
+}
+
+/// The versions of the toolchains in a target's environment, if it has any and the
+/// environment exists.
+pub fn toolchains(root: &Path, target: &Target) -> Result<BTreeMap<Tool, String>> {
+    if target.toolchains.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    match find(root_str(root)?, &target.id)? {
+        Some(container) => toolchains_in(&container.id),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
+/// Such as `go 1.27.5, zig 0.17.1`.
+pub fn list(toolchains: &BTreeMap<Tool, String>) -> String {
+    let all: Vec<_> = toolchains.iter().map(|(t, v)| format!("{t} {v}")).collect();
+    all.join(", ")
 }
 
 /// Where a target's modules are cached. This depends on its image, which is
 /// prepared if necessary.
 pub fn cache_entry(root: &Path, target: &Target, cache: &Cache) -> Result<Option<Entry>> {
-    let recipe = recipe(target)?;
-    cache.entry(root_str(root)?, target, &recipe, &recipe.prepare()?)
+    let root = root_str(root)?;
+    let mut spec = Spec::new(root, target)?;
+    // One that exists keeps its toolchains.
+    if let Some(container) = find(root, &target.id)?
+        && docker::label(&container.id, CONFIG)? == spec.digest()?
+    {
+        let image = docker::label(&container.id, IMAGE)?;
+        return cache.entry(root, target, &image, &docker::image_of(&container.id)?);
+    }
+    spec.recipe.resolve()?;
+    let id = spec.recipe.prepare()?;
+    cache.entry(root, target, &spec.recipe.image()?, &id)
 }
 
 fn container_name(root: &str, id: &str) -> String {
@@ -236,6 +292,7 @@ pub struct Status {
     pub target: String,
     pub perl: String,
     pub upt: String,
+    pub toolchains: String,
     pub state: String,
 }
 
@@ -247,12 +304,13 @@ pub fn status(root: &Path, resolve: impl Fn(&str) -> Option<Target>) -> Result<V
     for container in docker::containers(&[(PROJECT, root)])? {
         let target = docker::label(&container.id, TARGET)?;
         let current = match resolve(&target).map(|target| Spec::new(root, &target)) {
-            Some(Ok(spec)) => spec.digest() == docker::label(&container.id, CONFIG)?,
+            Some(Ok(spec)) => spec.digest()? == docker::label(&container.id, CONFIG)?,
             Some(Err(_)) | None => false,
         };
         all.push(Status {
             perl: docker::label(&container.id, PERL)?,
             upt: docker::label(&container.id, UPT)?,
+            toolchains: list(&toolchains_in(&container.id)?),
             state: container.state + if current { "" } else { " (stale)" },
             target,
         });
@@ -346,7 +404,7 @@ mod tests {
         let mut new = old.clone();
         new.perl.release.patch += 1;
         let digest = |target| Spec::new("/p", target).unwrap().digest();
-        assert_ne!(digest(&old), digest(&new));
+        assert_ne!(digest(&old).unwrap(), digest(&new).unwrap());
     }
 
     #[test]

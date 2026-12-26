@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
+use crate::environment::IMAGE;
 use crate::image::{self, Recipe};
 use crate::lock::Run;
 use crate::target::{self, Target};
@@ -141,18 +142,18 @@ impl Cache {
         Some(dir.join(&image::digest(&[root])[..16]))
     }
 
-    /// The cache for a target, in containers made from this image.
+    /// The cache for a target, in containers made from the image with this name and ID.
     pub fn entry(
         &self,
         root: &str,
         target: &Target,
-        recipe: &Recipe,
         image: &str,
+        id: &str,
     ) -> Result<Option<Entry>> {
-        let base = docker::image_label(image, image::BASE)?;
-        let packages = docker::capture(&["run", "--rm", image, "sh", "-c", PACKAGES])
+        let base = docker::image_label(id, image::BASE)?;
+        let packages = docker::capture(&["run", "--rm", id, "sh", "-c", PACKAGES])
             .context("listing the system packages")?;
-        let identity = identity(target, &recipe.image(), &base, &packages)?;
+        let identity = identity(target, image, &base, &packages)?;
         Ok(self.at(root, target, identity))
     }
 
@@ -201,6 +202,8 @@ fn identity(target: &Target, image: &str, base: &str, packages: &str) -> Result<
         packages,
         &target.env,
         &target.cpan,
+        // The image has their versions.
+        &target.toolchains,
         &target.pre_build,
         // Without it, the tests should fail if something has to be installed.
         target.install_dependencies,
@@ -232,7 +235,8 @@ impl<'a> Modules<'a> {
             target,
             container,
             lib: recipe.local_lib(),
-            identity: identity(target, &recipe.image(), &base, &packages)?,
+            // Not what its recipe is now, as toolchains may have newer versions.
+            identity: identity(target, &docker::label(container, IMAGE)?, &base, &packages)?,
             packages,
         })
     }
@@ -506,6 +510,7 @@ mod tests {
             "[profile.x]\nperl = '5.40'\nenv.ALIEN_INSTALL_TYPE = 'system'",
             "[profile.x]\nperl = '5.40'\nenv.ALIEN_INSTALL_TYPE = 'share'",
             "[profile.x]\nperl = '5.40'\ncpan = ['Foo']",
+            "[profile.x]\nperl = '5.40'\ntoolchains.go = 'stable'",
             "[profile.x]\nperl = '5.40'\n[test]\ninstall_dependencies = false",
         ] {
             assert_ne!(id(plain), id(other), "{other}");
@@ -542,7 +547,9 @@ mod tests {
         let image = |body: &str| {
             let target = target(body);
             let arch = target.arch.unwrap_or(crate::config::Arch::X86_64);
-            Recipe::new(&target, arch).unwrap().image()
+            let mut recipe = Recipe::new(&target, arch).unwrap();
+            recipe.resolve().unwrap();
+            recipe.image().unwrap()
         };
         let mut images: Vec<_> = [
             "[profile.x]\nperl = '5.40'",
