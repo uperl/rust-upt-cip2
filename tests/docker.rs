@@ -27,7 +27,9 @@ impl Project {
         command
             .args(args)
             .current_dir(&self.0)
-            .env("UPT_CIP2_CACHE_DIR", self.cache());
+            .env("UPT_CIP2_CACHE_DIR", self.cache())
+            // For the locks.
+            .env("XDG_STATE_HOME", self.cache().join("state"));
         command
     }
 
@@ -316,6 +318,8 @@ fn shells_get_a_terminal_and_missing_ones_are_explained() {
             "/dev/null",
         ])
         .current_dir(&project.0)
+        .env("UPT_CIP2_CACHE_DIR", project.cache())
+        .env("XDG_STATE_HOME", project.cache().join("state"))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -1189,28 +1193,143 @@ fn concurrent_runs_install_and_save_one_at_a_time() {
     assert!(!warm.contains("installing dependencies"), "{warm}");
 }
 
+/// Leaves a command running in the environment. Returns once it runs.
+fn open_session(project: &Project) -> Child {
+    let mut child = project
+        .command(&["exec", "--", "sh", "-c", "echo up; exec sleep 300"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut up = [0; 3];
+    let out = child.stdout.as_mut().unwrap();
+    std::io::Read::read_exact(out, &mut up).unwrap();
+    child
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn modules_are_not_removed_while_another_command_could_use_them() {
+    let project = testable("cache-in-use", PLAIN, "ok 1;");
+    assert!(test_with(&project, &[]).0);
+    project.ok(&["stop-all"]);
+    let makefile = std::fs::read_to_string(project.0.join("Makefile.PL")).unwrap();
+    let without = makefile.replace(", 'Convert::Base32' => '0.02'", "");
+    assert_ne!(makefile, without);
+    std::fs::write(project.0.join("Makefile.PL"), without).unwrap();
+
+    // This has the modules from the cache.
+    let mut session = open_session(&project);
+    let (ok, err) = test_with(&project, &[]);
+    let present = ["exec", "--", "perl", "-MConvert::Base32", "-e1"];
+    let kept = project.run_in(&project.0, &present).status.success();
+    project.ok(&["stop-all"]);
+    let _ = session.kill();
+    let _ = session.wait();
+    assert!(
+        !ok && err.contains("no longer required: Convert::Base32;"),
+        "{err}"
+    );
+    assert!(err.contains("close that first"), "{err}");
+    assert!(kept, "{err}");
+
+    // Without it, they are removed, and the test finds that one is missing.
+    let (ok, err) = test_with(&project, &[]);
+    assert!(
+        !ok && err.contains("Can't locate Convert/Base32.pm"),
+        "{err}"
+    );
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn modules_are_not_saved_if_system_packages_change_meanwhile() {
+    let project = Project::new(
+        "cache-meanwhile",
+        "[build]\nperl = '5.44.0'
+[hooks]\npre_build = [
+  ['upt', 'cpan', 'install', '--no-test', 'Convert::Base32'],
+  ['sh', '-c', 'touch /work/ready; until [ -e /work/go ]; do sleep 0.1; done'],
+]",
+    );
+    write_module(&project, "1.00");
+    std::fs::write(project.0.join("Makefile.PL"), MAKEFILE_PL).unwrap();
+    let build = |args: &[&str]| {
+        let out = project.run_in(&project.0, &[&["build", "--output", "out"], args].concat());
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let id = project.ok(&["exec", "--author", "--", "hostname"]);
+
+    let running = project
+        .command(&["build", "--output", "out"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while !project.0.join("ready").exists() {
+        assert!(std::time::Instant::now() < deadline, "the hook did not run");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let edit = "0,/^Version: /s/^Version: .*/&+newer/";
+    let changed = Command::new("docker")
+        .args(["exec", "--user", "root", &id, "sed", "-i", edit])
+        .arg("/var/lib/dpkg/status")
+        .output()
+        .unwrap();
+    std::fs::write(project.0.join("go"), "").unwrap();
+    let out = running.wait_with_output().unwrap();
+    assert!(changed.status.success(), "{changed:?}");
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains("as the system packages changed in the meantime"),
+        "{err}"
+    );
+    assert_eq!(cached(&project), Vec::<PathBuf>::new());
+
+    // Nor does the next build in this container use them.
+    assert!(build(&[]).contains("for another configuration"));
+    // A new one has the packages of the image again.
+    project.ok(&["clean", "--author"]);
+    assert!(build(&[]).contains("author: cached the modules in"));
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn commands_with_different_caches_still_wait_for_each_other() {
+    let project = testable("cache-two", PLAIN, "ok 1;");
+    let runs = ["one", "two"].map(|name| {
+        project
+            .command(&["test"])
+            .env("UPT_CIP2_CACHE_DIR", project.cache().join(name))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    });
+    let errs = runs.map(|run| {
+        let out = run.wait_with_output().unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{err}");
+        err
+    });
+    let count = |what: &str| errs.iter().filter(|err| err.contains(what)).count();
+    assert!(count("waiting for another command") >= 1, "{errs:?}");
+    assert_eq!(count("installing dependencies"), 1, "{errs:?}");
+    assert_eq!(count("not caching"), 0, "{errs:?}");
+}
+
 #[test]
 #[ignore = "needs docker"]
 fn modules_are_not_saved_while_another_command_could_change_them() {
     let project = testable("cache-session", PLAIN, "ok 1;");
-    // Returns once the command runs.
-    let open = || {
-        let mut child = project
-            .command(&["exec", "--", "sh", "-c", "echo up; exec sleep 300"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut up = [0; 3];
-        let out = child.stdout.as_mut().unwrap();
-        std::io::Read::read_exact(out, &mut up).unwrap();
-        child
-    };
     let refused = "not caching the installed modules, as another command is running";
 
     // Both an open command and what is left of one that was killed.
     for killed in [false, true] {
-        let mut session = open();
+        let mut session = open_session(&project);
         if killed {
             session.kill().unwrap();
             session.wait().unwrap();
@@ -1235,11 +1354,9 @@ fn a_passed_variable_reaches_the_tests_and_is_not_kept() {
         &format!("{PLAIN}\n[hooks]\npost_test = [['sh', '-c', 'test \"$SECRET\" = hush']]"),
         "is $ENV{SECRET}, 'hush';",
     );
-    let out = Command::new(env!("CARGO_BIN_EXE_upt-cip2"))
-        .args(["test", "--pass-env", "SECRET"])
+    let out = project
+        .command(&["test", "--pass-env", "SECRET"])
         .env("SECRET", "hush")
-        .env("UPT_CIP2_CACHE_DIR", project.cache())
-        .current_dir(&project.0)
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);

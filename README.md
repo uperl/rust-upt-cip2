@@ -94,8 +94,9 @@ that was built for another one.
 
 Modules are saved after all of them were installed, and before any test runs. They
 are not saved if anything else changed them, such as a command in `upt cip2 shell`
-or a hook or test, or if such a command is still running. CIP2 says so, and `stop`
-starts over.
+or a hook or test, or if such a command is still running. Nor are they if system
+packages changed while they were installed, for example because of a hook. CIP2 says
+so, and `stop` starts over.
 
 All of them are removed and installed again, even in a container that you kept:
 
@@ -117,7 +118,8 @@ has no effect on modules that a container has already.
 Caches are in `upt-cip2/dependencies` in the user's cache directory (on Linux,
 `~/.cache`), or in `dependencies` in the directory that `UPT_CIP2_CACHE_DIR` names.
 Only the newest one of each target is kept. The locks that commands wait for are
-there too, so use the same directory for all commands.
+always in `upt-cip2/locks` in the user's state directory (on Linux,
+`~/.local/state`).
 
 ## Building
 

@@ -109,7 +109,7 @@ pub struct Entry {
 }
 
 /// CIP2's own directory for caches.
-pub fn dir() -> Result<PathBuf> {
+fn dir() -> Result<PathBuf> {
     Ok(
         match std::env::var_os(DIR_VARIABLE).filter(|dir| !dir.is_empty()) {
             Some(dir) => std::path::absolute(dir)?,
@@ -213,20 +213,27 @@ struct Modules<'a> {
     target: &'a Target,
     container: &'a str,
     lib: &'static str,
+    /// What [`PACKAGES`] printed, which is part of the identity.
+    packages: String,
     /// Known even if no cache is used, as a later command may use one.
     identity: String,
+}
+
+fn packages(container: &str) -> Result<String> {
+    docker::capture(&["exec", container, "sh", "-c", PACKAGES])
+        .context("listing the system packages")
 }
 
 impl<'a> Modules<'a> {
     fn new(target: &'a Target, recipe: &Recipe, container: &'a str) -> Result<Self> {
         let base = docker::label(container, image::BASE)?;
-        let packages = docker::capture(&["exec", container, "sh", "-c", PACKAGES])
-            .context("listing the system packages")?;
+        let packages = packages(container)?;
         Ok(Modules {
             target,
             container,
             lib: recipe.local_lib(),
             identity: identity(target, &recipe.image(), &base, &packages)?,
+            packages,
         })
     }
 
@@ -250,7 +257,19 @@ impl<'a> Modules<'a> {
         self.script(RECORD, &state).map(drop)
     }
 
-    /// Remove all of them.
+    /// Remove all of them, unless that would be while something else may use them.
+    fn discard(&self, busy: bool, why: &str) -> Result<()> {
+        if busy || docker::busy(self.container)? {
+            bail!(
+                "everything has to be installed again, as {why}; but another command is running \
+                 in the environment, so close that first, or use 'upt cip2 stop {}'",
+                self.target.option()
+            );
+        }
+        self.announce(&format!("installing everything again, as {why}"));
+        self.reset()
+    }
+
     fn reset(&self) -> Result<()> {
         self.script(RESET, "")?;
         self.record(EMPTY)
@@ -329,20 +348,16 @@ impl<'a> Dependencies<'a> {
         let (identity, recorded) = state.split_once(' ').unwrap_or_default();
         if passed || identity != modules.identity {
             if tree != EMPTY {
-                if busy {
-                    bail!(
-                        "the installed modules have to be removed, but another command is running \
-                         in the environment; close it, or use 'upt cip2 stop {}'",
-                        target.option()
-                    );
-                }
-                modules.announce(if passed {
-                    "installing everything again, as --pass-env may have an effect on it"
-                } else {
-                    "installing everything again, as the installed modules are for another \
-                     configuration"
-                });
+                modules.discard(
+                    busy,
+                    if passed {
+                        "--pass-env may have an effect on it"
+                    } else {
+                        "the installed modules are for another configuration"
+                    },
+                )?;
             }
+            // Also if there are none, for the rest of what is recorded.
             modules.reset()?;
             tree = EMPTY.to_string();
         }
@@ -377,11 +392,8 @@ impl<'a> Dependencies<'a> {
         if extra.is_empty() {
             return Ok(false);
         }
-        self.modules.announce(&format!(
-            "installing everything again, as this is no longer required: {}",
-            extra.join(" ")
-        ));
-        self.modules.reset()?;
+        let why = format!("this is no longer required: {}", extra.join(" "));
+        self.modules.discard(self.busy, &why)?;
         Ok(true)
     }
 
@@ -418,6 +430,11 @@ impl<'a> Dependencies<'a> {
         // Not recorded either, so that no later command takes them for CIP2's own.
         if self.busy || docker::busy(self.modules.container)? {
             self.refuse("another command is running in the environment");
+            return Ok(());
+        }
+        // With the old identity still recorded, the next command removes them.
+        if packages(self.modules.container)? != self.modules.packages {
+            self.refuse("the system packages changed in the meantime");
             return Ok(());
         }
         self.modules.record(&tree)?;

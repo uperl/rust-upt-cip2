@@ -1,6 +1,8 @@
 //! Keeping commands that use the same environment out of each other's way.
 //!
-//! Each environment has two locks, which are files on the host that stay empty:
+//! Each environment has two locks, which are files on the host that stay empty. They
+//! are not with the caches, as their place must not depend on a setting that two
+//! commands may have different values for.
 //!
 //! * `run`, for one build, test or removal at a time, from start to finish.
 //! * `modules`, for its installed modules. A build or test has this one alone until
@@ -19,7 +21,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 
-use crate::{cache, image};
+use crate::image;
 
 struct Lock {
     file: File,
@@ -29,7 +31,11 @@ struct Lock {
 
 impl Lock {
     fn open(root: &str, id: &str, kind: &str) -> Result<Self> {
-        let dir = cache::dir()?.join("locks");
+        // Only Linux has the first one.
+        let dir = dirs::state_dir()
+            .or_else(dirs::data_local_dir)
+            .context("there is no home directory for the locks of environments")?
+            .join("upt-cip2/locks");
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         // Never deleted, as another command may be waiting for it.
         let path = dir.join(format!("{}.{kind}", &image::digest(&[root, id])[..32]));
