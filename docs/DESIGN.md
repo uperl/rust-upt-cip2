@@ -468,14 +468,29 @@ cache protocol should be designed alongside the implementation. Generated state
 belongs outside version-controlled project configuration.
 
 Installed CPAN modules are cached as one archive per project, target and identity,
-outside of the containers. README.md says what the identity has. Toolchains that
-CIP2 provisions must become part of it. An archive is written after a successful
+outside of the containers. README.md says what the identity has. An archive is written after a successful
 installation and before anything is tested, and gets its name only when it is
 complete. A container records what CIP2 installed in it and for which identity.
 Modules that something else changed are never cached, and those for another identity
 are removed. Locks on the host, for each environment, keep other commands away while
 modules are installed and saved. In GitHub Actions, the archives are kept with
 GitHub's own cache, for a month at most.
+
+Upstream Rust, Go and Zig toolchains are part of the prepared image. CIP2 resolves a
+selector such as `stable` with the upstream release index, using a container for the
+download, and the image's name depends on the result. A separate 64-bit build stage
+downloads and verifies them, for 32-bit targets as well, so an image is never left
+with a part of one. A container is labelled with the versions it has. Whether its
+configuration is current depends only on the selectors, so a new upstream release
+does not make existing environments unusable.
+
+Looking up a target's cache creates its container without starting it. The container
+gets its modules when it first starts. So a cache that something else puts in place,
+as the GitHub workflow does, is always for the toolchains that will be used. If the
+toolchains in a container change after that, its modules are not cached, and those
+that were installed before the change are removed. Only one command at a time creates,
+starts or removes a container, and others see it once it has its modules. If that
+command is killed, the next one does it again.
 
 ## Diagnostics and validation
 

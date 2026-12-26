@@ -108,6 +108,26 @@ fn a_single_target_is_the_default() {
 }
 
 #[test]
+fn a_passed_variable_cannot_select_a_toolchain() {
+    let project = Scratch::new(&[(
+        "cip2.toml",
+        "schema = 1\n[matrix]\nperl = ['5.40']\n[test.toolchains]\ngo = 'stable'",
+    )]);
+    let out = Command::new(env!("CARGO_BIN_EXE_upt-cip2"))
+        .args(["test", "--pass-env", "GOTOOLCHAIN"])
+        .env("GOTOOLCHAIN", "auto")
+        .current_dir(&project.0)
+        .output()
+        .unwrap();
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(!out.status.success());
+    assert!(
+        err.contains("GOTOOLCHAIN would select another toolchain"),
+        "{err}"
+    );
+}
+
+#[test]
 fn unconfigured_project_has_defaults_but_no_matrix() {
     let project = Scratch::new(&[("dist.ini", "")]);
     let check = project.ok(&["check"]);

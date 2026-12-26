@@ -7,6 +7,7 @@ use serde::Serialize;
 
 use crate::config::{Arch, BuildType, Config, Hook, Profile};
 use crate::perl::{Release, Selector};
+use crate::toolchain::Toolchains;
 
 /// First stable series whose `Configure` supports quadmath.
 const QUADMATH_MINOR: u32 = 22;
@@ -31,7 +32,7 @@ const PROVISIONED_ENV: &[&str] = &[
 ];
 
 /// Check that a variable can be passed to a target from CIP2's own environment.
-pub fn check_passed_env(name: &str) -> Result<()> {
+fn check_passed_env(name: &str) -> Result<()> {
     if name.is_empty() || name.contains('=') {
         bail!("invalid environment variable name {name:?}");
     }
@@ -60,6 +61,10 @@ pub struct Target {
     pub env: BTreeMap<String, String>,
     pub packages: Vec<String>,
     pub cpan: Vec<String>,
+    /// Compilers from upstream, as they were asked for. What that means is found out
+    /// when the target's environment is created.
+    #[serde(skip_serializing_if = "Toolchains::is_empty")]
+    pub toolchains: Toolchains,
     /// The CPAN mirror that modules come from, if not from MetaCPAN.
     pub cpan_mirror: Option<String>,
     pub post_test: Vec<Hook>,
@@ -144,6 +149,21 @@ pub fn expand(config: &Config) -> Result<Vec<Target>> {
     }
 }
 
+/// Check that a variable can be passed to all of these targets.
+pub fn check_passed_env_for(targets: &[Target], name: &str) -> Result<()> {
+    check_passed_env(name)?;
+    match targets
+        .iter()
+        .find(|target| target.toolchains.reserve(name))
+    {
+        Some(target) => bail!(
+            "{name} would select another toolchain than `toolchains` does for '{}'",
+            target.id
+        ),
+        None => Ok(()),
+    }
+}
+
 /// The identity of the target for a plain Perl.
 pub fn perl_id(perl: Selector) -> String {
     format!("{PERL_ID_PREFIX}{perl}")
@@ -165,6 +185,7 @@ pub fn author(config: &Config, kind: BuildType) -> Result<Target, String> {
     // Author tools commonly need Git, and the images do not have it.
     target.packages = vec!["git".to_string()];
     target.cpan.clear();
+    target.toolchains = config.build.toolchains.clone();
     target.post_test.clear();
     target.pre_build = config.hooks.pre_build.clone();
     Ok(target)
@@ -181,6 +202,7 @@ fn plain(config: &Config, id: String, perl: Selector) -> Result<Target, Vec<Stri
         env: BTreeMap::new(),
         packages: Vec::new(),
         cpan: Vec::new(),
+        toolchains: Toolchains::default(),
         post_test: Vec::new(),
     };
     let mut target = resolve(config, id, &profile)?;
@@ -222,6 +244,7 @@ fn resolve(config: &Config, id: String, profile: &Profile) -> Result<Target, Vec
     if profile.longdouble && profile.quadmath {
         problems.push("longdouble and quadmath cannot be combined".to_string());
     }
+    let toolchains = config.test.toolchains.with(&profile.toolchains);
     for (name, value) in &profile.env {
         if name.is_empty() || name.contains(['=', '\0']) {
             problems.push(format!("invalid environment variable name {name:?}"));
@@ -229,6 +252,11 @@ fn resolve(config: &Config, id: String, profile: &Profile) -> Result<Target, Vec
         if PROVISIONED_ENV.contains(&name.as_str()) {
             problems.push(format!(
                 "env.{name} is set by CIP2 to provide Perl and UPT, and cannot be overridden"
+            ));
+        }
+        if toolchains.reserve(name) {
+            problems.push(format!(
+                "env.{name} would select another toolchain than `toolchains` does"
             ));
         }
         if value.contains('\0') {
@@ -274,6 +302,7 @@ fn resolve(config: &Config, id: String, profile: &Profile) -> Result<Target, Vec
         env: profile.env.clone(),
         packages: combine(&config.test.packages, &profile.packages),
         cpan: combine(&config.test.cpan, &profile.cpan),
+        toolchains,
         cpan_mirror: config.cpan.mirror.clone(),
         pre_build: Vec::new(),
         dist_zilla: false,
@@ -310,6 +339,41 @@ mod tests {
 
     fn error(body: &str) -> String {
         expand_str(body).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn toolchains_are_inherited_and_overridden_one_by_one() {
+        let config = Config::parse(
+            r#"
+            schema = 1
+            [build.toolchains]
+            zig = "master"
+            [test.toolchains]
+            rust = "stable"
+            go = "1.26"
+            [matrix]
+            perl = ["5.40"]
+            [profile.x]
+            perl = "5.40"
+            toolchains.rust = "nightly"
+            "#,
+        )
+        .unwrap();
+        let targets = expand(&config).unwrap();
+        assert_eq!(targets[0].toolchains.to_string(), "go 1.26, rust stable");
+        assert_eq!(targets[1].toolchains.to_string(), "go 1.26, rust nightly");
+        let author = author(&config, BuildType::Makemaker).unwrap();
+        assert_eq!(author.toolchains.to_string(), "zig master");
+    }
+
+    #[test]
+    fn variables_cannot_select_another_toolchain() {
+        let with = |toolchains: &str| {
+            format!("[profile.x]\nperl = '5.40'\n{toolchains}\nenv.GOTOOLCHAIN = 'auto'")
+        };
+        assert!(error(&with("toolchains.go = 'stable'")).contains("env.GOTOOLCHAIN"));
+        expand_str(&with("toolchains.rust = 'stable'")).unwrap();
+        expand_str(&with("")).unwrap();
     }
 
     #[test]

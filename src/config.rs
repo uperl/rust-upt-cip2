@@ -13,6 +13,7 @@ use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor, value};
 use serde::{Deserialize, Serialize};
 
 use crate::perl::Selector;
+use crate::toolchain::Toolchains;
 
 /// The only schema version this release understands.
 pub const SCHEMA: i64 = 1;
@@ -49,6 +50,9 @@ pub struct Build {
     pub kind: Option<BuildType>,
     /// The authoring Perl, independent of every target's Perl.
     pub perl: Option<Selector>,
+    /// Those of the authoring environment, independent of every target's.
+    #[serde(default)]
+    pub toolchains: Toolchains,
 }
 
 /// Where every environment gets CPAN modules.
@@ -99,6 +103,8 @@ pub struct Test {
     /// CPAN modules for every target, in addition to the profile's own.
     #[serde(deserialize_with = "arguments")]
     pub cpan: Vec<String>,
+    /// Toolchains for every target, unless the profile has another selector.
+    pub toolchains: Toolchains,
 }
 
 impl Default for Test {
@@ -107,6 +113,7 @@ impl Default for Test {
             install_dependencies: true,
             packages: Vec::new(),
             cpan: Vec::new(),
+            toolchains: Toolchains::default(),
         }
     }
 }
@@ -139,6 +146,8 @@ pub struct Profile {
     /// CPAN modules beyond the distribution's own prerequisites.
     #[serde(default)]
     pub cpan: Vec<String>,
+    #[serde(default)]
+    pub toolchains: Toolchains,
     #[serde(default)]
     pub post_test: Vec<Hook>,
 }
@@ -390,6 +399,24 @@ mod tests {
             let err = error(&format!("[test]\n{setting} = [\"a\\u0000b\"]"));
             assert!(err.contains("NUL"), "{setting}: {err}");
             assert!(err.contains("line 3"), "{setting}: {err}");
+        }
+    }
+
+    #[test]
+    fn toolchains_need_a_known_name_and_selector() {
+        for section in ["build", "test", "profile.x"] {
+            let with = |line: &str| {
+                let perl = if section == "test" {
+                    ""
+                } else {
+                    "perl = '5.40'\n"
+                };
+                format!("[{section}]\n{perl}toolchains.{line}")
+            };
+            Config::parse(&format!("schema = 1\n{}", with("rust = 'nightly'"))).unwrap();
+            assert!(error(&with("python = 'stable'")).contains("unknown variant `python`"));
+            assert!(error(&with("go = 'tip'")).contains("invalid go version 'tip'"));
+            assert!(error(&with("go = 1.26")).contains("expected a string"));
         }
     }
 

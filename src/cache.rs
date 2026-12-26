@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
+use crate::environment::IMAGE;
 use crate::image::{self, Recipe};
 use crate::lock::Run;
 use crate::target::{self, Target};
@@ -41,6 +42,20 @@ set -e
 packages=$(dpkg-query --show --showformat '${Package}:${Architecture} ${Version} ${Status}\n')
 echo "$packages" | LC_ALL=C sort | sha256sum | cut -d ' ' -f 1
 "#;
+
+/// Prints a digest of what decides how the toolchains of `image` compile, apart from
+/// the environment. Not what they download, or anything else that they keep. The time
+/// of the last change, which nothing can set, is much faster than reading everything.
+/// It is different in each container.
+const TOOLCHAINS: &str = r#"
+set -e
+cd
+found=$(find /opt/cip2 .rustup/toolchains .cargo/bin .cargo/config .cargo/config.toml \
+    .config/go/env ! -type d -printf '%p %y %m %s %l %C@\n' 2> /dev/null || true)
+echo "$found" | LC_ALL=C sort | sha256sum | cut -d ' ' -f 1
+"#;
+
+const TOOLCHAINS_CHANGED: &str = "something changed the toolchains or their configuration";
 
 /// What [`TREE`] prints if there are no modules.
 const EMPTY: &str = "empty";
@@ -141,18 +156,18 @@ impl Cache {
         Some(dir.join(&image::digest(&[root])[..16]))
     }
 
-    /// The cache for a target, in containers made from this image.
+    /// The cache for a target, in containers made from the image with this name and ID.
     pub fn entry(
         &self,
         root: &str,
         target: &Target,
-        recipe: &Recipe,
         image: &str,
+        id: &str,
     ) -> Result<Option<Entry>> {
-        let base = docker::image_label(image, image::BASE)?;
-        let packages = docker::capture(&["run", "--rm", image, "sh", "-c", PACKAGES])
+        let base = docker::image_label(id, image::BASE)?;
+        let packages = docker::capture(&["run", "--rm", id, "sh", "-c", PACKAGES])
             .context("listing the system packages")?;
-        let identity = identity(target, &recipe.image(), &base, &packages)?;
+        let identity = identity(target, image, &base, &packages)?;
         Ok(self.at(root, target, identity))
     }
 
@@ -201,6 +216,8 @@ fn identity(target: &Target, image: &str, base: &str, packages: &str) -> Result<
         packages,
         &target.env,
         &target.cpan,
+        // The image has their versions.
+        &target.toolchains,
         &target.pre_build,
         // Without it, the tests should fail if something has to be installed.
         target.install_dependencies,
@@ -217,11 +234,20 @@ struct Modules<'a> {
     packages: String,
     /// Known even if no cache is used, as a later command may use one.
     identity: String,
+    /// What [`TOOLCHAINS`] printed, or nothing if the target has none.
+    toolchains: String,
 }
 
 fn packages(container: &str) -> Result<String> {
     docker::capture(&["exec", container, "sh", "-c", PACKAGES])
         .context("listing the system packages")
+}
+
+fn toolchains(target: &Target, container: &str) -> Result<String> {
+    if target.toolchains.is_empty() {
+        return Ok(String::new());
+    }
+    docker::capture(&["exec", container, "sh", "-c", TOOLCHAINS]).context("reading the toolchains")
 }
 
 impl<'a> Modules<'a> {
@@ -232,9 +258,21 @@ impl<'a> Modules<'a> {
             target,
             container,
             lib: recipe.local_lib(),
-            identity: identity(target, &recipe.image(), &base, &packages)?,
+            // Not what its recipe is now, as toolchains may have newer versions.
+            identity: identity(target, &docker::label(container, IMAGE)?, &base, &packages)?,
             packages,
+            toolchains: toolchains(target, container)?,
         })
+    }
+
+    /// Whether the toolchains are no longer those that the environment was created
+    /// with, for example because of `rustup`. Its image has only their versions.
+    fn toolchains_changed(&self) -> Result<bool> {
+        if self.target.toolchains.is_empty() {
+            return Ok(false);
+        }
+        let original = self.script("cat ~/.upt-cip2/toolchains", "")?;
+        Ok(self.toolchains != original)
     }
 
     fn announce(&self, what: &str) {
@@ -292,8 +330,8 @@ impl<'a> Modules<'a> {
     }
 }
 
-/// Take over a container that was just created, with modules from the cache if
-/// there are any.
+/// Take over a container that was just started for the first time, with modules from
+/// the cache if there are any.
 pub fn create(
     cache: &Cache,
     root: &str,
@@ -305,7 +343,16 @@ pub fn create(
     if let Some(entry) = cache.at(root, target, modules.identity.clone()) {
         modules.restore(&entry.path);
     }
+    let script = r#"mkdir -p ~/.upt-cip2; echo "$2" > ~/.upt-cip2/toolchains"#;
+    modules.script(script, &modules.toolchains)?;
+    // Last, for `is_created`.
     modules.record(&modules.tree()?)
+}
+
+/// Whether [`create`] was completed for a running container.
+pub fn is_created(container: &str) -> Result<bool> {
+    let script = "test -s ~/.upt-cip2/state && echo yes || echo no";
+    Ok(docker::capture(&["exec", container, "sh", "-c", script])? == "yes")
 }
 
 /// The modules in a container that CIP2 is about to install more in.
@@ -323,8 +370,9 @@ pub struct Dependencies<'a> {
 }
 
 impl<'a> Dependencies<'a> {
-    /// If they were installed for another configuration, or with variables that were
-    /// passed on then or will be now, they are removed.
+    /// If they were installed for another configuration, with toolchains that were
+    /// changed since, or with variables that were passed on then or will be now, they
+    /// are removed.
     pub fn open(
         cache: &Cache,
         root: &str,
@@ -341,6 +389,19 @@ impl<'a> Dependencies<'a> {
             modules.identity = PASSED.to_string();
             entry = None;
         }
+        let changed = modules.toolchains_changed()?;
+        if changed {
+            if entry.take().is_some() {
+                modules.announce(&format!(
+                    "not caching the installed modules, as {TOOLCHAINS_CHANGED}; \
+                     'upt cip2 stop {}' starts over",
+                    target.option()
+                ));
+            }
+            // What is installed from now on is for the toolchains as they are, so it
+            // can stay in this container until they change again.
+            modules.identity = image::digest(&[&modules.identity, &modules.toolchains]);
+        }
 
         let busy = !run.alone() || docker::busy(container)?;
         let mut tree = modules.tree()?;
@@ -352,6 +413,8 @@ impl<'a> Dependencies<'a> {
                     busy,
                     if passed {
                         "--pass-env may have an effect on it"
+                    } else if changed {
+                        TOOLCHAINS_CHANGED
                     } else {
                         "the installed modules are for another configuration"
                     },
@@ -415,6 +478,14 @@ impl<'a> Dependencies<'a> {
     }
 
     fn try_save(&self) -> Result<()> {
+        // Since they were used. The next command notices too, and removes the modules.
+        if toolchains(self.modules.target, self.modules.container)? != self.modules.toolchains {
+            self.refuse(&format!(
+                "{TOOLCHAINS_CHANGED}; 'upt cip2 stop {}' starts over",
+                self.modules.target.option()
+            ));
+            return Ok(());
+        }
         if !self.managed {
             self.refuse(&format!(
                 "something other than CIP2 changed them; 'upt cip2 stop {}' starts over",
@@ -506,6 +577,7 @@ mod tests {
             "[profile.x]\nperl = '5.40'\nenv.ALIEN_INSTALL_TYPE = 'system'",
             "[profile.x]\nperl = '5.40'\nenv.ALIEN_INSTALL_TYPE = 'share'",
             "[profile.x]\nperl = '5.40'\ncpan = ['Foo']",
+            "[profile.x]\nperl = '5.40'\ntoolchains.go = 'stable'",
             "[profile.x]\nperl = '5.40'\n[test]\ninstall_dependencies = false",
         ] {
             assert_ne!(id(plain), id(other), "{other}");
@@ -542,7 +614,9 @@ mod tests {
         let image = |body: &str| {
             let target = target(body);
             let arch = target.arch.unwrap_or(crate::config::Arch::X86_64);
-            Recipe::new(&target, arch).unwrap().image()
+            let mut recipe = Recipe::new(&target, arch).unwrap();
+            recipe.resolve().unwrap();
+            recipe.image().unwrap()
         };
         let mut images: Vec<_> = [
             "[profile.x]\nperl = '5.40'",

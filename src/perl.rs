@@ -114,7 +114,7 @@ impl Serialize for Selector {
 
 /// A decimal component with no sign and no leading zeros, so that each release
 /// has one spelling (`5.8.4`, never `5.008004`).
-fn component(text: &str) -> Option<u32> {
+pub fn component(text: &str) -> Option<u32> {
     let canonical =
         text.bytes().all(|b| b.is_ascii_digit()) && (text == "0" || !text.starts_with('0'));
     canonical.then(|| text.parse().ok()).flatten()

@@ -25,6 +25,13 @@ post_test = [["prove", "-bv", "t/sample.t"]]
 perl = "5.40.0"
 arch = "i686"
 debug = true
+toolchains.rust = "1.85.1"
+post_test = [["rustc", "--version"], ["cargo", "--version"]]
+
+[profile.toolchains]
+perl = "5.44.0"
+toolchains = { go = "1.26.3", rust = "1.85.1", zig = "0.14.1" }
+post_test = [["go", "version"], ["rustc", "--version"], ["zig", "version"]]
 
 [hooks]
 post_test = [["dpkg", "--status", "libsodium23"]]
