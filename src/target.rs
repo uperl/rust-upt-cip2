@@ -63,6 +63,9 @@ pub struct Target {
     /// The CPAN mirror that modules come from, if not from MetaCPAN.
     pub cpan_mirror: Option<String>,
     pub post_test: Vec<Hook>,
+    /// Hooks that can install modules, in the authoring environment.
+    #[serde(skip)]
+    pub pre_build: Vec<Hook>,
     /// Whether modules are installed for Dist::Zilla, rather than for a
     /// distribution being tested.
     #[serde(skip)]
@@ -163,6 +166,7 @@ pub fn author(config: &Config, kind: BuildType) -> Result<Target, String> {
     target.packages = vec!["git".to_string()];
     target.cpan.clear();
     target.post_test.clear();
+    target.pre_build = config.hooks.pre_build.clone();
     Ok(target)
 }
 
@@ -271,6 +275,7 @@ fn resolve(config: &Config, id: String, profile: &Profile) -> Result<Target, Vec
         packages: combine(&config.test.packages, &profile.packages),
         cpan: combine(&config.test.cpan, &profile.cpan),
         cpan_mirror: config.cpan.mirror.clone(),
+        pre_build: Vec::new(),
         dist_zilla: false,
         post_test: [&config.hooks.post_test[..], &profile.post_test[..]].concat(),
     })
@@ -288,7 +293,7 @@ fn combine(shared: &[String], own: &[String]) -> Vec<String> {
 }
 
 /// Identities end up in container names, paths and CI job names.
-fn valid_id(id: &str) -> bool {
+pub fn valid_id(id: &str) -> bool {
     id.starts_with(|c: char| c.is_ascii_alphanumeric())
         && id
             .chars()

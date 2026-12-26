@@ -24,8 +24,11 @@ it is also available as `upt cip2`.
 | `upt cip2 shell [TARGET] [--shell NAME]` | Open an interactive shell, `bash` by default |
 | `upt cip2 bash [TARGET]`, `zsh [TARGET]` | Open that shell |
 | `upt cip2 status` | List this project's environments |
-| `upt cip2 stop [TARGET]` | Discard one environment |
-| `upt cip2 stop-all` | Discard all of this project's environments |
+| `upt cip2 stop [TARGET]` | Discard one environment, but not its cached modules |
+| `upt cip2 stop-all` | Discard all of this project's environments, in the same way |
+| `upt cip2 cache [TARGET] [--json]` | Show where a target's modules are cached |
+| `upt cip2 clean [TARGET]` | Discard one environment and its cached modules |
+| `upt cip2 clean-all` | Discard all of this project's environments and cached modules |
 
 `TARGET` is `--profile NAME`, `--perl VERSION`, or `--author` for the environment
 that `build` uses.
@@ -35,8 +38,8 @@ that `build` uses.
 the repository.
 
 `--perl` accepts any Perl, whether or not it is in the matrix. With neither
-`--profile` nor `--perl`, a project's only target is selected (for `stop`, its
-only environment); if there are several, that is an error.
+`--profile` nor `--perl`, a project's only target is selected (for `stop` and
+`clean`, its only environment); if there are several, that is an error.
 
 Exit status is 0 on success, 1 on failure and 2 for a command line error. `exec`
 and the shells exit with the status of what they ran.
@@ -66,6 +69,57 @@ verifies the checksum. Images are built with BuildKit if Docker has it; set
 Commands run as the container's `cip` user, whose user ID is 1000. If yours
 differs, they may not be able to write to the project. `i686` containers run
 without Docker's seccomp filter, which would block their networking.
+
+## Cached modules
+
+`build` and `test` save the CPAN modules that they install, with everything that
+belongs to them, such as the libraries of an Alien. A new container for the same
+target starts with those, so after `stop` nothing has to be compiled again. They
+are only a starting point: what is missing or too old is installed as usual, and a
+run without a cache works the same way.
+
+Each target of each project has its own cache, and so does the authoring
+environment. It is used only if all of these are the same:
+
+* the target's name
+* the exact Perl, its build options and its architecture
+* the exact image that the container is made from, the version of every system
+  package in it, and the version of UPT
+* `packages`, `cpan`, `cpan.mirror`, `env` and `install_dependencies`, and for the
+  authoring environment, `hooks.pre_build`
+
+So give a profile that tests an Alien with the system's library, using
+`env.ALIEN_INSTALL_TYPE = "system"`, a name of its own, and it never sees a library
+that was built for another one.
+
+Modules are saved after all of them were installed, and before any test runs. They
+are not saved if anything else changed them, such as a command in `upt cip2 shell`
+or a hook or test, or if such a command is still running. Nor are they if system
+packages changed while they were installed, for example because of a hook. CIP2 says
+so, and `stop` starts over.
+
+All of them are removed and installed again, even in a container that you kept:
+
+* if the distribution no longer requires one of them. Otherwise the tests would not
+  notice that it still uses that module.
+* if they were installed for another configuration.
+* for `test --pass-env`, and in the next run without it, as a variable such as `CC`
+  or `ALIEN_INSTALL_TYPE` can change what gets installed. These runs do not use the
+  cache. `ALIEN_BUILD_GITHUB_TOKEN`, `GH_TOKEN` and `GITHUB_TOKEN` have no such
+  effect. For any variable that is not secret, use `env` in a profile instead.
+
+`build`, `test`, `stop` and `clean` wait for each other if they are for the same
+environment, and `exec` and `shell` wait until modules are installed.
+
+Modules stay as they are while they meet the requirements. To get newer releases,
+use `clean`. `--no-cache` makes `build` and `test` neither use nor save a cache; it
+has no effect on modules that a container has already.
+
+Caches are in `upt-cip2/dependencies` in the user's cache directory (on Linux,
+`~/.cache`), or in `dependencies` in the directory that `UPT_CIP2_CACHE_DIR` names.
+Only the newest one of each target is kept. The locks that commands wait for are
+always in `upt-cip2/locks` in the user's state directory (on Linux,
+`~/.local/state`).
 
 ## Building
 
@@ -176,6 +230,15 @@ the token of the workflow run as `ALIEN_BUILD_GITHUB_TOKEN`, add this to the job
 The token can only read, and expires when the job ends, but every module that is
 installed could use it until then. If the repository is private, that includes
 reading its contents.
+
+The modules that a run installs are [kept](#cached-modules) in the repository's
+GitHub Actions cache for later runs. Each month (in UTC) starts without any, so that
+newer releases get tested. GitHub does not let other branches use what a
+pull request saves, and the workflow does not use the cache at all for the events
+`pull_request_target` and `workflow_run`. A job that publishes something should not
+use this cache. To install everything in every run, use `cache: false` in the same
+way as `github-token` above. To start over once, delete the caches, for example
+with `gh cache delete --all`.
 
 `v0` is the newest release 0.x of CIP2. To keep the version from changing, use the
 tag of one release, such as `v0.2.0`, or a commit. The workflow downloads CIP2 if

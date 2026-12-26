@@ -467,6 +467,16 @@ The exact state locations, locking, cache format, cache retention and CI
 cache protocol should be designed alongside the implementation. Generated state
 belongs outside version-controlled project configuration.
 
+Installed CPAN modules are cached as one archive per project, target and identity,
+outside of the containers. README.md says what the identity has. Toolchains that
+CIP2 provisions must become part of it. An archive is written after a successful
+installation and before anything is tested, and gets its name only when it is
+complete. A container records what CIP2 installed in it and for which identity.
+Modules that something else changed are never cached, and those for another identity
+are removed. Locks on the host, for each environment, keep other commands away while
+modules are installed and saved. In GitHub Actions, the archives are kept with
+GitHub's own cache, for a month at most.
+
 ## Diagnostics and validation
 
 For each run, report the selected profile, actual backend and environment,

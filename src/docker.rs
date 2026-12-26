@@ -50,6 +50,19 @@ pub fn capture_with_input<S: AsRef<OsStr>>(args: &[S], input: &Path) -> Result<S
     text(output)
 }
 
+/// Run docker with its output going to a new file.
+pub fn capture_to_file<S: AsRef<OsStr>>(args: &[S], to: &Path) -> Result<()> {
+    let file = File::create(to).with_context(|| format!("writing {}", to.display()))?;
+    let output = command(args)
+        .stdin(Stdio::null())
+        .stdout(file)
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|child| child.wait_with_output())
+        .context("running docker")?;
+    text(output).map(drop)
+}
+
 fn text(output: Output) -> Result<String> {
     if !output.status.success() {
         bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
@@ -172,6 +185,20 @@ pub fn containers(labels: &[(&str, &str)]) -> Result<Vec<Container>> {
 pub fn label(container: &str, name: &str) -> Result<String> {
     let format = format!("{{{{index .Config.Labels {name:?}}}}}");
     capture(&["container", "inspect", "--format", &format, container])
+}
+
+/// The label of an image, which containers made from it have too.
+pub fn image_label(image: &str, name: &str) -> Result<String> {
+    let format = format!("{{{{index .Config.Labels {name:?}}}}}");
+    capture(&["image", "inspect", "--format", &format, image])
+}
+
+/// Whether any command runs in a container, other than the one it was made with.
+/// That includes a command whose `docker exec` was killed.
+pub fn busy(container: &str) -> Result<bool> {
+    let format = "{{len .ExecIDs}}";
+    let running = capture(&["container", "inspect", "--format", format, container])?;
+    Ok(running != "0")
 }
 
 /// Run docker for its effect. Its output goes to stderr, keeping stdout for the

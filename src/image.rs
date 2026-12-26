@@ -16,6 +16,9 @@ use crate::target::{PerlTarget, Target};
 /// The UPT release installed in every container.
 pub const UPT_VERSION: &str = "0.1.7";
 
+/// The label with the exact image that a prepared one was made from.
+pub const BASE: &str = "org.uperl.cip2.base";
+
 /// Where the image keeps Dist::Zilla, apart from the target's modules.
 const DIST_ZILLA: &str = "/opt/dzil";
 
@@ -42,7 +45,7 @@ const UPT_I686: (&str, &str) = (
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recipe {
     pub platform: &'static str,
-    arch: Arch,
+    pub arch: Arch,
     upt: (&'static str, &'static str),
     base: String,
     /// What [`PROBE`] must print.
@@ -77,6 +80,17 @@ impl Recipe {
     pub fn image(&self) -> String {
         let hash = digest(&[self.platform, &self.expected, &self.dockerfile(&self.base)]);
         format!("upt-cip2:{}", &hash[..16])
+    }
+
+    /// Where UPT installs modules. With Dist::Zilla, they are for Dist::Zilla
+    /// itself, so that its plugins, hooks and interactive installs all see the
+    /// same ones.
+    pub fn local_lib(&self) -> &'static str {
+        if self.dist_zilla {
+            "/home/cip/dzil"
+        } else {
+            "/home/cip/perl5"
+        }
     }
 
     /// Build the image unless it already exists, and return its immutable ID.
@@ -158,13 +172,11 @@ RUN echo "{sha256}  /tmp/upt.tar.gz" | sha256sum --check && tar -xzf /tmp/upt.ta
             text += "RUN [\"apt-get\", \"update\"]\n";
             text += &self.install_packages(&["apt-get"]);
         }
-        // Modules are installed for whatever the container is for. With
-        // Dist::Zilla, that is Dist::Zilla itself, so that its plugins, hooks
-        // and interactive installs all see the same modules.
-        let (local_lib, bin) = if self.dist_zilla {
-            ("/home/cip/dzil", format!("{DIST_ZILLA}/bin:"))
+        let local_lib = self.local_lib();
+        let bin = if self.dist_zilla {
+            format!("{DIST_ZILLA}/bin:")
         } else {
-            ("/home/cip/perl5", String::new())
+            String::new()
         };
         // UPT runs Perl with only the directories in its own configuration, so
         // that has to list all of these, including where it installs.
@@ -179,7 +191,8 @@ RUN echo "{sha256}  /tmp/upt.tar.gz" | sha256sum --check && tar -xzf /tmp/upt.ta
         });
         // Every variable set here is in `target::PROVISIONED_ENV`.
         text += &format!(
-            r#"USER cip
+            r#"LABEL {BASE}={base}
+USER cip
 RUN mkdir -p {local_lib} ~/.config/upt && printf '%s\n' '[perl]' 'default = "target"' '[perl.target]' 'install-base = "{local_lib}"' 'lib = {lib}'{cpan} > ~/.config/upt/config.toml
 ENV PATH={local_lib}/bin:{bin}$PATH PERL5LIB={perl5lib} PERL_MM_OPT=INSTALL_BASE={local_lib} PERL_MB_OPT="--install_base {local_lib}"
 "#

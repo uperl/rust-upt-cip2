@@ -11,11 +11,13 @@ use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 
 mod build;
+mod cache;
 mod config;
 mod docker;
 mod environment;
 mod git;
 mod image;
+mod lock;
 mod perl;
 mod project;
 mod requirement;
@@ -23,6 +25,7 @@ mod target;
 mod testing;
 
 use build::Archive;
+use cache::Cache;
 use perl::Selector;
 use project::{Location, Project};
 use target::Target;
@@ -65,6 +68,9 @@ enum Command {
         /// Print JSON, including the archive's checksum
         #[arg(long)]
         json: bool,
+        /// Neither use nor save cached modules
+        #[arg(long)]
+        no_cache: bool,
     },
     /// Test the distribution in the environment of each selected target
     Test {
@@ -80,6 +86,9 @@ enum Command {
         /// of what they need, without saving it; may be repeated
         #[arg(long, value_name = "NAME")]
         pass_env: Vec<String>,
+        /// Neither use nor save cached modules
+        #[arg(long)]
+        no_cache: bool,
     },
     /// Run a command in a target's environment
     Exec {
@@ -108,13 +117,28 @@ enum Command {
     },
     /// List this project's environments
     Status,
-    /// Discard a target's environment
+    /// Show where a target's installed modules are cached
+    Cache {
+        #[command(flatten)]
+        selection: Selection,
+        /// Print JSON, for use by CI
+        #[arg(long)]
+        json: bool,
+    },
+    /// Discard a target's environment, but not its cached modules
     Stop {
         #[command(flatten)]
         selection: Selection,
     },
-    /// Discard all of this project's environments
+    /// Discard all of this project's environments, but not their cached modules
     StopAll,
+    /// Discard a target's environment and its cached modules
+    Clean {
+        #[command(flatten)]
+        selection: Selection,
+    },
+    /// Discard all of this project's environments and cached modules
+    CleanAll,
 }
 
 #[derive(Args)]
@@ -205,12 +229,25 @@ fn run(cli: Cli) -> Result<u8> {
             environment::stop_all(&location.root)?;
             return Ok(0);
         }
+        Command::Clean { selection } => {
+            environment::clean(&location.root, selection.id().as_deref(), &Cache::new()?)?;
+            return Ok(0);
+        }
+        Command::CleanAll => {
+            environment::clean_all(&location.root, &Cache::new()?)?;
+            return Ok(0);
+        }
         _ => {}
     }
 
     let project = location.load()?;
     let shell = |selection: Selection, shell: &str| {
-        environment::shell(&project.root, &selection.select(&project)?, shell)
+        environment::shell(
+            &project.root,
+            &selection.select(&project)?,
+            &Cache::new()?,
+            shell,
+        )
     };
     let output = match cli.command {
         Command::Check => check(&project)?,
@@ -223,11 +260,15 @@ fn run(cli: Cli) -> Result<u8> {
                 describe(&target)?
             }
         }
-        Command::Build { output, json } => {
+        Command::Build {
+            output,
+            json,
+            no_cache,
+        } => {
             // Settings that only testing uses should still not be found
             // invalid after a long build.
             target::expand(&project.config)?;
-            let archive = build::build(&project, &output)?;
+            let archive = build::build(&project, &output, &cache(no_cache)?)?;
             if json {
                 to_json(&archive)?
             } else {
@@ -240,9 +281,25 @@ fn run(cli: Cli) -> Result<u8> {
             all,
             archive,
             pass_env,
-        } => return test(&project, &selection, all, archive.as_deref(), &pass_env),
+            no_cache,
+        } => {
+            let cache = cache(no_cache)?;
+            return test(
+                &project,
+                &selection,
+                all,
+                archive.as_deref(),
+                &pass_env,
+                &cache,
+            );
+        }
         Command::Exec { selection, command } => {
-            return environment::exec(&project.root, &selection.select(&project)?, &command);
+            return environment::exec(
+                &project.root,
+                &selection.select(&project)?,
+                &Cache::new()?,
+                &command,
+            );
         }
         Command::Shell {
             selection,
@@ -251,10 +308,30 @@ fn run(cli: Cli) -> Result<u8> {
         Command::Bash { selection } => return shell(selection, "bash"),
         Command::Zsh { selection } => return shell(selection, "zsh"),
         Command::Status => status(&project)?,
-        Command::Stop { .. } | Command::StopAll => unreachable!("handled above"),
+        Command::Cache { selection, json } => {
+            let target = selection.select(&project)?;
+            let entry = environment::cache_entry(&project.root, &target, &Cache::new()?)?
+                .context("caching is off")?;
+            if json {
+                to_json(&entry)?
+            } else {
+                format!("{}\n{}\n", entry.path.display(), cache::describe(&entry))
+            }
+        }
+        Command::Stop { .. } | Command::StopAll | Command::Clean { .. } | Command::CleanAll => {
+            unreachable!("handled above")
+        }
     };
     print(&output)?;
     Ok(0)
+}
+
+fn cache(disabled: bool) -> Result<Cache> {
+    if disabled {
+        Ok(Cache::disabled())
+    } else {
+        Cache::new()
+    }
 }
 
 fn print(output: &str) -> Result<()> {
@@ -273,6 +350,7 @@ fn test(
     all: bool,
     archive: Option<&Path>,
     pass_env: &[String],
+    cache: &Cache,
 ) -> Result<u8> {
     for name in pass_env {
         target::check_passed_env(name).context("--pass-env")?;
@@ -291,7 +369,7 @@ fn test(
         Some(path) => Archive::open(path)?,
         None => {
             built = TempDir::new()?;
-            build::build(project, &built.0)?
+            build::build(project, &built.0, cache)?
         }
     };
     let name = archive.path.file_name().unwrap_or_default().display();
@@ -305,7 +383,7 @@ fn test(
         let release = target.perl.release.to_string();
         let options = target.perl.options().join(" ");
         eprintln!("upt-cip2: {id}: Perl {release} {options}");
-        let result = match testing::test(&project.root, target, &archive, pass_env) {
+        let result = match testing::test(&project.root, target, &archive, pass_env, cache) {
             Ok(()) => "PASS",
             Err(err) => {
                 eprintln!("upt-cip2: {id}: {err:#}");
