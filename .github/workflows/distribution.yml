@@ -26,7 +26,8 @@ on:
         default: false
       cache:
         description: >-
-          Whether to keep the CPAN modules that get installed for later runs.
+          Whether to keep the CPAN modules that get installed for later runs, until
+          the end of the month.
         type: boolean
         default: true
 
@@ -118,14 +119,17 @@ jobs:
           echo "targets=$targets" >> "$GITHUB_OUTPUT"
 
       # Saved under the checksum of its contents, which is not known yet. So this
-      # looks for the newest one with the same identity.
+      # looks for the newest one with the same identity. Each month starts without
+      # any, to test with the newest releases of the modules.
       - name: Identify the cached modules
         id: cache
         if: env.USE_CACHE == 'true'
         working-directory: project/${{ inputs.directory }}
         run: |
           upt-cip2 cache --author --json |
-            jq -r '"path=" + .path, "prefix=cip2-modules-" + .identity + "-"' >> "$GITHUB_OUTPUT"
+            jq -r --arg month "$(date -u +%Y-%m)" \
+              '"path=" + .path, "prefix=cip2-modules-" + $month + "-" + .identity + "-"' \
+              >> "$GITHUB_OUTPUT"
 
       - name: Restore the cached modules
         id: restore
@@ -224,14 +228,17 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       # Saved under the checksum of its contents, which is not known yet. So this
-      # looks for the newest one with the same identity.
+      # looks for the newest one with the same identity. Each month starts without
+      # any, to test with the newest releases of the modules.
       - name: Identify the cached modules
         id: cache
         if: env.USE_CACHE == 'true'
         working-directory: project/${{ inputs.directory }}
         run: |
           upt-cip2 cache "$TARGET" --json |
-            jq -r '"path=" + .path, "prefix=cip2-modules-" + .identity + "-"' >> "$GITHUB_OUTPUT"
+            jq -r --arg month "$(date -u +%Y-%m)" \
+              '"path=" + .path, "prefix=cip2-modules-" + $month + "-" + .identity + "-"' \
+              >> "$GITHUB_OUTPUT"
 
       - name: Restore the cached modules
         id: restore

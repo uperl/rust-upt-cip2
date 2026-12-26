@@ -471,9 +471,11 @@ Installed CPAN modules are cached as one archive per project, target and identit
 outside of the containers. README.md says what the identity has. Toolchains that
 CIP2 provisions must become part of it. An archive is written after a successful
 installation and before anything is tested, and gets its name only when it is
-complete, so that readers and concurrent writers need no locks. A container records
-what CIP2 installed in it, and modules that something else changed are never
-cached. In GitHub Actions, the archives are kept with GitHub's own cache.
+complete. A container records what CIP2 installed in it and for which identity.
+Modules that something else changed are never cached, and those for another identity
+are removed. Locks on the host, for each environment, keep other commands away while
+modules are installed and saved. In GitHub Actions, the archives are kept with
+GitHub's own cache, for a month at most.
 
 ## Diagnostics and validation
 

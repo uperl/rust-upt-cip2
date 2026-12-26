@@ -16,6 +16,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::image::{self, Recipe};
+use crate::lock::Run;
 use crate::target::{self, Target};
 use crate::{build, docker};
 
@@ -24,6 +25,22 @@ const DIR_VARIABLE: &str = "UPT_CIP2_CACHE_DIR";
 
 /// Change this if the files' format or meaning does.
 const FORMAT: u32 = 1;
+
+/// Variables that can be passed on without an effect on what gets installed. All
+/// others may have one, such as `CC` or `ALIEN_INSTALL_TYPE`.
+const HARMLESS: [&str; 3] = ["ALIEN_BUILD_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"];
+
+/// The identity of modules that were installed with other variables than those. The
+/// variables are not part of it, as they may be secret.
+const PASSED: &str = "passed-env";
+
+/// Prints a digest of the system packages and their versions, including those that
+/// were not asked for.
+const PACKAGES: &str = r#"
+set -e
+packages=$(dpkg-query --show --showformat '${Package}:${Architecture} ${Version} ${Status}\n')
+echo "$packages" | LC_ALL=C sort | sha256sum | cut -d ' ' -f 1
+"#;
 
 /// What [`TREE`] prints if there are no modules.
 const EMPTY: &str = "empty";
@@ -44,7 +61,7 @@ fi
 } | LC_ALL=C sort | sha256sum | cut -d ' ' -f 1
 "#;
 
-/// Writes `$2` as the state in [`Dependencies::open`].
+/// Writes `$2` as the state in [`Modules::record`].
 const RECORD: &str = r#"
 set -e
 mkdir -p ~/.upt-cip2
@@ -91,15 +108,27 @@ pub struct Entry {
     pub identity: String,
 }
 
-impl Cache {
-    pub fn new() -> Result<Self> {
-        let dir = match std::env::var_os(DIR_VARIABLE).filter(|dir| !dir.is_empty()) {
+/// CIP2's own directory for caches.
+pub fn dir() -> Result<PathBuf> {
+    Ok(
+        match std::env::var_os(DIR_VARIABLE).filter(|dir| !dir.is_empty()) {
             Some(dir) => std::path::absolute(dir)?,
             None => dirs::cache_dir()
                 .with_context(|| format!("there is no cache directory; set {DIR_VARIABLE}"))?
                 .join("upt-cip2"),
-        };
-        Ok(Cache(Some(dir.join("dependencies"))))
+        },
+    )
+}
+
+/// Whether these variables, passed on to the installation of modules, may have an
+/// effect on it.
+pub fn affected_by(pass_env: &[String]) -> bool {
+    pass_env.iter().any(|name| !HARMLESS.contains(&&**name))
+}
+
+impl Cache {
+    pub fn new() -> Result<Self> {
+        Ok(Cache(Some(dir()?.join("dependencies"))))
     }
 
     pub fn disabled() -> Self {
@@ -112,22 +141,29 @@ impl Cache {
         Some(dir.join(&image::digest(&[root])[..16]))
     }
 
-    /// The cache for a target, in an image or container with this base.
+    /// The cache for a target, in containers made from this image.
     pub fn entry(
         &self,
         root: &str,
         target: &Target,
         recipe: &Recipe,
-        base: &str,
+        image: &str,
     ) -> Result<Option<Entry>> {
-        let Some(project) = self.project(root) else {
-            return Ok(None);
-        };
-        let identity = identity(target, &recipe.image(), base)?;
-        Ok(Some(Entry {
-            path: project.join(&target.id).join(format!("{identity}.tar.gz")),
+        let base = docker::image_label(image, image::BASE)?;
+        let packages = docker::capture(&["run", "--rm", image, "sh", "-c", PACKAGES])
+            .context("listing the system packages")?;
+        let identity = identity(target, &recipe.image(), &base, &packages)?;
+        Ok(self.at(root, target, identity))
+    }
+
+    fn at(&self, root: &str, target: &Target, identity: String) -> Option<Entry> {
+        Some(Entry {
+            path: self
+                .project(root)?
+                .join(&target.id)
+                .join(format!("{identity}.tar.gz")),
             identity,
-        }))
+        })
     }
 
     /// Delete a project's caches: those of one target, or of all of them.
@@ -153,91 +189,44 @@ impl Cache {
 
 /// A digest of what installed modules depend on. The image's name covers the Perl
 /// and how it was built, the platform, UPT, the CPAN mirror and the system
-/// packages. `base` is exactly the image that it was made from.
-fn identity(target: &Target, image: &str, base: &str) -> Result<String> {
+/// packages that were asked for. `base` is exactly the image that it was made from,
+/// and `packages` a digest of all [`PACKAGES`], as those that were added to it are
+/// whichever were the newest then.
+fn identity(target: &Target, image: &str, base: &str, packages: &str) -> Result<String> {
     let inputs = serde_json::to_string(&(
         FORMAT,
         &target.id,
         image,
         base,
+        packages,
         &target.env,
         &target.cpan,
         &target.pre_build,
+        // Without it, the tests should fail if something has to be installed.
+        target.install_dependencies,
     ))?;
     Ok(image::digest(&[&inputs])[..32].to_string())
 }
 
-/// The modules installed in a target's container.
-pub struct Dependencies<'a> {
+/// The directory of modules in a target's container.
+struct Modules<'a> {
     target: &'a Target,
     container: &'a str,
-    /// The directory they are in.
     lib: &'static str,
     /// Known even if no cache is used, as a later command may use one.
     identity: String,
-    entry: Option<Entry>,
-    /// [`TREE`] when CIP2 last changed them.
-    recorded: String,
-    /// Whether nothing else has changed them since, and they are for the target as
-    /// it is configured now. Otherwise, only the user knows what they are.
-    managed: bool,
 }
 
-impl<'a> Dependencies<'a> {
-    /// Take over a container that was just created, with modules from the cache if
-    /// there are any.
-    pub fn create(
-        cache: &Cache,
-        root: &str,
-        target: &'a Target,
-        recipe: &Recipe,
-        container: &'a str,
-    ) -> Result<()> {
-        let mut new = Self::new(cache, root, target, recipe, container)?;
-        if let Some(entry) = &new.entry {
-            new.restore(&entry.path);
-        }
-        new.recorded = new.tree()?;
-        new.record(&new.recorded)
-    }
-
-    /// The modules in a container that CIP2 is about to install more in.
-    pub fn open(
-        cache: &Cache,
-        root: &str,
-        target: &'a Target,
-        recipe: &Recipe,
-        container: &'a str,
-        pass_env: &[String],
-    ) -> Result<Self> {
-        let mut found = Self::new(cache, root, target, recipe, container)?;
-        found.recorded = found.tree()?;
-        let state = found
-            .script("cat ~/.upt-cip2/state", "")
-            .unwrap_or_default();
-        found.managed = state == found.state(&found.recorded)
-            // This decides whether an Alien uses the system's library or its own,
-            // and is not part of the identity. The target's `env` is.
-            && !pass_env.iter().any(|name| name.starts_with("ALIEN_INSTALL_"));
-        Ok(found)
-    }
-
-    fn new(
-        cache: &Cache,
-        root: &str,
-        target: &'a Target,
-        recipe: &Recipe,
-        container: &'a str,
-    ) -> Result<Self> {
+impl<'a> Modules<'a> {
+    fn new(target: &'a Target, recipe: &Recipe, container: &'a str) -> Result<Self> {
         let base = docker::label(container, image::BASE)?;
-        Ok(Dependencies {
+        let packages = docker::capture(&["exec", container, "sh", "-c", PACKAGES])
+            .context("listing the system packages")?;
+        Ok(Modules {
             target,
             container,
             lib: recipe.local_lib(),
-            identity: identity(target, &recipe.image(), &base)?,
-            entry: cache.entry(root, target, recipe, &base)?,
-            recorded: String::new(),
-            managed: true,
+            identity: identity(target, &recipe.image(), &base, &packages)?,
         })
     }
 
@@ -256,14 +245,15 @@ impl<'a> Dependencies<'a> {
             .context("reading the installed modules")
     }
 
-    /// What is recorded for a tree. If the configuration changes, modules that were
-    /// installed because of the old one do not belong in the new one's cache.
-    fn state(&self, tree: &str) -> String {
-        format!("{} {tree}", self.identity)
+    fn record(&self, tree: &str) -> Result<()> {
+        let state = format!("{} {tree}", self.identity);
+        self.script(RECORD, &state).map(drop)
     }
 
-    fn record(&self, tree: &str) -> Result<()> {
-        self.script(RECORD, &self.state(tree)).map(drop)
+    /// Remove all of them.
+    fn reset(&self) -> Result<()> {
+        self.script(RESET, "")?;
+        self.record(EMPTY)
     }
 
     fn restore(&self, path: &Path) {
@@ -281,11 +271,95 @@ impl<'a> Dependencies<'a> {
             }
         }
     }
+}
+
+/// Take over a container that was just created, with modules from the cache if
+/// there are any.
+pub fn create(
+    cache: &Cache,
+    root: &str,
+    target: &Target,
+    recipe: &Recipe,
+    container: &str,
+) -> Result<()> {
+    let modules = Modules::new(target, recipe, container)?;
+    if let Some(entry) = cache.at(root, target, modules.identity.clone()) {
+        modules.restore(&entry.path);
+    }
+    modules.record(&modules.tree()?)
+}
+
+/// The modules in a container that CIP2 is about to install more in.
+pub struct Dependencies<'a> {
+    modules: Modules<'a>,
+    run: &'a Run,
+    entry: Option<Entry>,
+    /// [`TREE`] when CIP2 last changed them.
+    recorded: String,
+    /// Whether nothing else has changed them since. Otherwise, only the user knows
+    /// what they are.
+    managed: bool,
+    /// Whether something else that runs in the container could change them.
+    busy: bool,
+}
+
+impl<'a> Dependencies<'a> {
+    /// If they were installed for another configuration, or with variables that were
+    /// passed on then or will be now, they are removed.
+    pub fn open(
+        cache: &Cache,
+        root: &str,
+        target: &'a Target,
+        recipe: &Recipe,
+        container: &'a str,
+        run: &'a Run,
+        pass_env: &[String],
+    ) -> Result<Self> {
+        let passed = affected_by(pass_env);
+        let mut modules = Modules::new(target, recipe, container)?;
+        let mut entry = cache.at(root, target, modules.identity.clone());
+        if passed {
+            modules.identity = PASSED.to_string();
+            entry = None;
+        }
+
+        let busy = !run.alone() || docker::busy(container)?;
+        let mut tree = modules.tree()?;
+        let state = modules.script("cat ~/.upt-cip2/state", "")?;
+        let (identity, recorded) = state.split_once(' ').unwrap_or_default();
+        if passed || identity != modules.identity {
+            if tree != EMPTY {
+                if busy {
+                    bail!(
+                        "the installed modules have to be removed, but another command is running \
+                         in the environment; close it, or use 'upt cip2 stop {}'",
+                        target.option()
+                    );
+                }
+                modules.announce(if passed {
+                    "installing everything again, as --pass-env may have an effect on it"
+                } else {
+                    "installing everything again, as the installed modules are for another \
+                     configuration"
+                });
+            }
+            modules.reset()?;
+            tree = EMPTY.to_string();
+        }
+        Ok(Dependencies {
+            managed: tree == EMPTY || tree == recorded,
+            recorded: tree,
+            modules,
+            run,
+            entry,
+            busy,
+        })
+    }
 
     /// Note which modules were installed because something asked for them by name.
     pub fn requested(&self, modules: &[String]) -> Result<()> {
         let script = r#"echo "$2" >> ~/.upt-cip2/requested"#;
-        self.script(script, &modules.join("\n")).map(drop)
+        self.modules.script(script, &modules.join("\n")).map(drop)
     }
 
     /// If modules are here only because of something that is no longer required,
@@ -295,7 +369,7 @@ impl<'a> Dependencies<'a> {
         if !self.managed {
             return Ok(false);
         }
-        let requested = self.script("cat ~/.upt-cip2/requested", "")?;
+        let requested = self.modules.script("cat ~/.upt-cip2/requested", "")?;
         let extra: Vec<_> = requested
             .lines()
             .filter(|module| !module.is_empty() && !required.contains(module))
@@ -303,12 +377,11 @@ impl<'a> Dependencies<'a> {
         if extra.is_empty() {
             return Ok(false);
         }
-        self.announce(&format!(
+        self.modules.announce(&format!(
             "installing everything again, as this is no longer required: {}",
             extra.join(" ")
         ));
-        self.script(RESET, "")?;
-        self.record(EMPTY)?;
+        self.modules.reset()?;
         Ok(true)
     }
 
@@ -316,36 +389,48 @@ impl<'a> Dependencies<'a> {
     /// unable to does not matter to the caller.
     pub fn save(&self) {
         if let Err(err) = self.try_save() {
-            self.announce(&format!("cannot cache the installed modules: {err:#}"));
+            self.modules
+                .announce(&format!("cannot cache the installed modules: {err:#}"));
+        }
+        self.run.installed();
+    }
+
+    fn refuse(&self, why: &str) {
+        if self.entry.is_some() {
+            self.modules
+                .announce(&format!("not caching the installed modules, as {why}"));
         }
     }
 
     fn try_save(&self) -> Result<()> {
         if !self.managed {
-            if self.entry.is_some() {
-                self.announce(&format!(
-                    "not caching the installed modules, as something other than CIP2 changed them \
-                     or the configuration did; 'upt cip2 stop {}' starts over",
-                    self.target.option()
-                ));
-            }
+            self.refuse(&format!(
+                "something other than CIP2 changed them; 'upt cip2 stop {}' starts over",
+                self.modules.target.option()
+            ));
             return Ok(());
         }
-        let tree = self.tree()?;
-        self.record(&tree)?;
+        let tree = self.modules.tree()?;
+        let saved = self.entry.as_ref().is_none_or(|entry| entry.path.exists());
+        if tree == self.recorded && (saved || tree == EMPTY) {
+            return Ok(());
+        }
+        // Not recorded either, so that no later command takes them for CIP2's own.
+        if self.busy || docker::busy(self.modules.container)? {
+            self.refuse("another command is running in the environment");
+            return Ok(());
+        }
+        self.modules.record(&tree)?;
         let Some(entry) = &self.entry else {
             return Ok(());
         };
-        if tree == EMPTY || (tree == self.recorded && entry.path.exists()) {
-            return Ok(());
-        }
 
         let dir = entry.path.parent().context("the cache has no directory")?;
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        // It gets its name only once it is complete. If there are several writers,
-        // the last one wins.
+        // It gets its name only once it is complete.
         let partial = dir.join(format!("{}.{}.partial", entry.identity, std::process::id()));
-        let args = ["exec", self.container, "sh", "-c", SAVE, "sh", self.lib];
+        let lib = self.modules.lib;
+        let args = ["exec", self.modules.container, "sh", "-c", SAVE, "sh", lib];
         let saved = docker::capture_to_file(&args, &partial).and_then(|()| {
             std::fs::rename(&partial, &entry.path)
                 .with_context(|| format!("writing {}", entry.path.display()))
@@ -354,7 +439,8 @@ impl<'a> Dependencies<'a> {
             let _ = std::fs::remove_file(&partial);
         }
         saved?;
-        self.announce(&format!("cached the modules in {}", entry.path.display()));
+        self.modules
+            .announce(&format!("cached the modules in {}", entry.path.display()));
         self.remove_others(dir, &entry.path)
     }
 
@@ -363,7 +449,8 @@ impl<'a> Dependencies<'a> {
         for file in std::fs::read_dir(dir)? {
             let path = file?.path();
             if path != keep && path.extension().is_some_and(|ext| ext == "gz") {
-                self.announce(&format!("deleting the outdated {}", path.display()));
+                self.modules
+                    .announce(&format!("deleting the outdated {}", path.display()));
                 std::fs::remove_file(&path)?;
             }
         }
@@ -390,7 +477,7 @@ mod tests {
     }
 
     fn id(body: &str) -> String {
-        identity(&target(body), "image", "base").unwrap()
+        identity(&target(body), "image", "base", "packages").unwrap()
     }
 
     #[test]
@@ -402,6 +489,7 @@ mod tests {
             "[profile.x]\nperl = '5.40'\nenv.ALIEN_INSTALL_TYPE = 'system'",
             "[profile.x]\nperl = '5.40'\nenv.ALIEN_INSTALL_TYPE = 'share'",
             "[profile.x]\nperl = '5.40'\ncpan = ['Foo']",
+            "[profile.x]\nperl = '5.40'\n[test]\ninstall_dependencies = false",
         ] {
             assert_ne!(id(plain), id(other), "{other}");
         }
@@ -410,9 +498,25 @@ mod tests {
             id("[profile.x]\nperl = '5.40'\nenv.ALIEN_INSTALL_TYPE = 'share'")
         );
         let target = target(plain);
-        let of = |image, base| identity(&target, image, base).unwrap();
-        assert_ne!(of("image", "base"), of("image", "newer base"));
-        assert_ne!(of("image", "base"), of("other image", "base"));
+        let of = |image, base, packages| identity(&target, image, base, packages).unwrap();
+        let usual = of("image", "base", "packages");
+        assert_ne!(usual, of("other image", "base", "packages"));
+        assert_ne!(usual, of("image", "newer base", "packages"));
+        assert_ne!(usual, of("image", "base", "newer packages"));
+    }
+
+    #[test]
+    fn only_known_variables_have_no_effect_on_modules() {
+        let affected = |names: &[&str]| {
+            let names: Vec<_> = names.iter().map(|name| name.to_string()).collect();
+            affected_by(&names)
+        };
+        assert!(!affected(&[]));
+        assert!(!affected(&["ALIEN_BUILD_GITHUB_TOKEN", "GH_TOKEN"]));
+        for name in ["ALIEN_INSTALL_TYPE", "CC", "PKG_CONFIG_PATH", "ANYTHING"] {
+            assert!(affected(&[name]), "{name}");
+            assert!(affected(&["GITHUB_TOKEN", name]), "{name}");
+        }
     }
 
     /// The rest of the identity: these are in the image's name.
@@ -446,7 +550,7 @@ mod tests {
         let id = |hooks: &str| {
             let config = Config::parse(&format!("schema = 1\n{hooks}")).unwrap();
             let author = target::author(&config, BuildType::DistZilla).unwrap();
-            identity(&author, "image", "base").unwrap()
+            identity(&author, "image", "base", "packages").unwrap()
         };
         assert_ne!(id(""), id("[hooks]\npre_build = [['a']]"));
         // These run after the modules are saved.

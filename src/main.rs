@@ -17,6 +17,7 @@ mod docker;
 mod environment;
 mod git;
 mod image;
+mod lock;
 mod perl;
 mod project;
 mod requirement;

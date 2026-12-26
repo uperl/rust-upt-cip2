@@ -8,10 +8,11 @@ use std::path::{Component, Path};
 
 use anyhow::{Context, Result, bail};
 
-use crate::cache::{Cache, Dependencies, Entry};
+use crate::cache::{self, Cache, Dependencies, Entry};
 use crate::config::Arch;
 use crate::docker::{self, Container};
 use crate::image::{self, Recipe, UPT_VERSION};
+use crate::lock::{Run, Session};
 use crate::target::Target;
 
 const PROJECT: &str = "org.uperl.cip2.project";
@@ -78,7 +79,8 @@ fn find(root: &str, id: &str) -> Result<Option<Container>> {
 }
 
 /// The running container for a target, created or restarted as needed. A new one
-/// starts with the modules in the cache.
+/// starts with the modules in the cache. The caller has a lock, a [`Run`] or a
+/// [`Session`].
 pub fn ensure(root: &Path, target: &Target, cache: &Cache) -> Result<String> {
     let root = root_str(root)?;
     let spec = Spec::new(root, target)?;
@@ -128,13 +130,18 @@ pub fn ensure(root: &Path, target: &Target, cache: &Cache) -> Result<String> {
     let id = docker::capture(&args)
         .with_context(|| format!("creating the environment for '{}'", target.id))?;
     let started = docker::capture(&["start", &id])
-        .and_then(|_| Dependencies::create(cache, root, target, &spec.recipe, &id));
+        .and_then(|_| cache::create(cache, root, target, &spec.recipe, &id));
     if let Err(err) = started {
         // By id, so this can only be the container just created.
         let _ = docker::capture(&["rm", "--force", &id]);
         return Err(err.context(format!("starting the environment for '{}'", target.id)));
     }
     Ok(id)
+}
+
+/// Wait until no other command builds, tests or removes this environment.
+pub fn lock(root: &Path, target: &Target) -> Result<Run> {
+    Run::new(root_str(root)?, &target.id)
 }
 
 /// The modules in a target's container, before CIP2 installs more. `pass_env` has
@@ -144,18 +151,19 @@ pub fn dependencies<'a>(
     target: &'a Target,
     container: &'a str,
     cache: &Cache,
+    run: &'a Run,
     pass_env: &[String],
 ) -> Result<Dependencies<'a>> {
     let recipe = recipe(target)?;
-    Dependencies::open(cache, root_str(root)?, target, &recipe, container, pass_env)
+    let root = root_str(root)?;
+    Dependencies::open(cache, root, target, &recipe, container, run, pass_env)
 }
 
 /// Where a target's modules are cached. This depends on its image, which is
 /// prepared if necessary.
 pub fn cache_entry(root: &Path, target: &Target, cache: &Cache) -> Result<Option<Entry>> {
     let recipe = recipe(target)?;
-    let base = docker::image_label(&recipe.prepare()?, image::BASE)?;
-    cache.entry(root_str(root)?, target, &recipe, &base)
+    cache.entry(root_str(root)?, target, &recipe, &recipe.prepare()?)
 }
 
 fn container_name(root: &str, id: &str) -> String {
@@ -170,13 +178,17 @@ fn container_name(root: &str, id: &str) -> String {
 /// Run a command in the target's environment, in the directory matching the
 /// current one, and return its exit status.
 pub fn exec(root: &Path, target: &Target, cache: &Cache, command: &[String]) -> Result<u8> {
-    let container = ensure(root, target, cache)?;
-    attach(root, &container, command)
+    let (session, container) = open(root, target, cache)?;
+    attach(root, &session, &container, command)
+}
+
+fn open(root: &Path, target: &Target, cache: &Cache) -> Result<(Session, String)> {
+    Session::new(root_str(root)?, &target.id, || ensure(root, target, cache))
 }
 
 /// Run an interactive shell in the target's environment.
 pub fn shell(root: &Path, target: &Target, cache: &Cache, shell: &str) -> Result<u8> {
-    let container = ensure(root, target, cache)?;
+    let (session, container) = open(root, target, cache)?;
     let probe = r#"command -v -- "$1""#;
     if !docker::succeeds(&["exec", &container, "sh", "-c", probe, "sh", shell])? {
         bail!(
@@ -184,10 +196,10 @@ pub fn shell(root: &Path, target: &Target, cache: &Cache, shell: &str) -> Result
             target.id
         );
     }
-    attach(root, &container, &[shell.to_string()])
+    attach(root, &session, &container, &[shell.to_string()])
 }
 
-fn attach(root: &Path, container: &str, command: &[String]) -> Result<u8> {
+fn attach(root: &Path, session: &Session, container: &str, command: &[String]) -> Result<u8> {
     let cwd = std::env::current_dir().context("reading the current directory")?;
     let mut args = vec!["exec".to_string(), "--interactive".to_string()];
     if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
@@ -197,6 +209,7 @@ fn attach(root: &Path, container: &str, command: &[String]) -> Result<u8> {
     args.push(format!("--workdir={}", workdir(root, &cwd)?));
     args.push(container.to_string());
     args.extend_from_slice(command);
+    session.hand_over()?;
     docker::attach(&args)
 }
 
@@ -251,44 +264,37 @@ pub fn status(root: &Path, resolve: impl Fn(&str) -> Option<Target>) -> Result<V
 /// Remove one environment. With no `id`, the project's only one.
 pub fn stop(root: &Path, id: Option<&str>) -> Result<()> {
     let root = root_str(root)?;
-    let container = match id {
-        Some(id) => {
-            find(root, id)?.with_context(|| format!("there is no environment for '{id}'"))?
-        }
-        None => {
-            let mut all = docker::containers(&[(PROJECT, root)])?;
-            match all.len() {
-                0 => bail!("this project has no environments"),
-                1 => all.remove(0),
-                n => bail!("this project has {n} environments; select one, or use stop-all"),
-            }
-        }
+    let id = match id {
+        Some(id) => id.to_string(),
+        None => only(root, "stop-all")?,
     };
-    remove(&container)
+    if !remove(root, &id, None)? {
+        bail!("there is no environment for '{id}'");
+    }
+    Ok(())
 }
 
 /// Remove one environment, if there is one, and its cache. With no `id`, the
 /// project's only one.
 pub fn clean(root: &Path, id: Option<&str>, cache: &Cache) -> Result<()> {
-    let project = root_str(root)?;
-    let only;
+    let root = root_str(root)?;
     let id = match id {
-        Some(id) => id,
-        None => {
-            let all = docker::containers(&[(PROJECT, project)])?;
-            let [container] = &all[..] else {
-                bail!(
-                    "this project has {} environments; select one, or use clean-all",
-                    all.len()
-                );
-            };
-            only = docker::label(&container.id, TARGET)?;
-            &only
-        }
+        Some(id) => id.to_string(),
+        None => only(root, "clean-all")?,
     };
-    // The cache first: this checks the name.
-    cache.clean(project, Some(id))?;
-    find(project, id)?.map_or(Ok(()), |container| remove(&container))
+    remove(root, &id, Some(cache)).map(drop)
+}
+
+/// The target of the project's only environment.
+fn only(root: &str, all: &str) -> Result<String> {
+    match &docker::containers(&[(PROJECT, root)])?[..] {
+        [] => bail!("this project has no environments"),
+        [container] => docker::label(&container.id, TARGET),
+        many => bail!(
+            "this project has {} environments; select one, or use {all}",
+            many.len()
+        ),
+    }
 }
 
 /// Remove every environment of this project, and its caches.
@@ -299,16 +305,25 @@ pub fn clean_all(root: &Path, cache: &Cache) -> Result<()> {
 
 /// Remove every environment of this project.
 pub fn stop_all(root: &Path) -> Result<()> {
-    for container in docker::containers(&[(PROJECT, root_str(root)?)])? {
-        remove(&container)?;
+    let root = root_str(root)?;
+    for container in docker::containers(&[(PROJECT, root)])? {
+        remove(root, &docker::label(&container.id, TARGET)?, None)?;
     }
     Ok(())
 }
 
-fn remove(container: &Container) -> Result<()> {
-    docker::capture(&["rm", "--force", &container.id])
-        .map(drop)
-        .context("removing the environment")
+/// Remove a target's environment, and its cache if that is given. Returns whether
+/// there was an environment.
+fn remove(root: &str, id: &str, cache: Option<&Cache>) -> Result<bool> {
+    let _run = Run::new(root, id)?;
+    if let Some(cache) = cache {
+        cache.clean(root, Some(id))?;
+    }
+    let Some(container) = find(root, id)? else {
+        return Ok(false);
+    };
+    docker::capture(&["rm", "--force", &container.id]).context("removing the environment")?;
+    Ok(true)
 }
 
 #[cfg(test)]

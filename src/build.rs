@@ -169,8 +169,9 @@ impl Archive {
 pub fn build(project: &Project, output: &Path, cache: &Cache) -> Result<Archive> {
     let kind = project.build_type()?;
     let author = project.author()?;
+    let run = environment::lock(&project.root, &author)?;
     let container = environment::ensure(&project.root, &author, cache)?;
-    let modules = environment::dependencies(&project.root, &author, &container, cache, &[])?;
+    let modules = environment::dependencies(&project.root, &author, &container, cache, &run, &[])?;
 
     let dir = docker::capture(&["exec", &container, "sh", "-c", COPY])
         .context("copying the project into the authoring environment")?;

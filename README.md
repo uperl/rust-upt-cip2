@@ -83,9 +83,10 @@ environment. It is used only if all of these are the same:
 
 * the target's name
 * the exact Perl, its build options and its architecture
-* the exact image that the container is made from, and the version of UPT
-* `packages`, `cpan`, `cpan.mirror` and `env`, and for the authoring environment,
-  `hooks.pre_build`
+* the exact image that the container is made from, the version of every system
+  package in it, and the version of UPT
+* `packages`, `cpan`, `cpan.mirror`, `env` and `install_dependencies`, and for the
+  authoring environment, `hooks.pre_build`
 
 So give a profile that tests an Alien with the system's library, using
 `env.ALIEN_INSTALL_TYPE = "system"`, a name of its own, and it never sees a library
@@ -93,19 +94,30 @@ that was built for another one.
 
 Modules are saved after all of them were installed, and before any test runs. They
 are not saved if anything else changed them, such as a command in `upt cip2 shell`
-or a hook or test, or if they were installed for an earlier configuration. CIP2
-says so, and `stop` starts over.
+or a hook or test, or if such a command is still running. CIP2 says so, and `stop`
+starts over.
 
-If the distribution no longer requires a module, all of them are installed again.
-Otherwise the tests would not notice that it still uses that module.
+All of them are removed and installed again, even in a container that you kept:
+
+* if the distribution no longer requires one of them. Otherwise the tests would not
+  notice that it still uses that module.
+* if they were installed for another configuration.
+* for `test --pass-env`, and in the next run without it, as a variable such as `CC`
+  or `ALIEN_INSTALL_TYPE` can change what gets installed. These runs do not use the
+  cache. `ALIEN_BUILD_GITHUB_TOKEN`, `GH_TOKEN` and `GITHUB_TOKEN` have no such
+  effect. For any variable that is not secret, use `env` in a profile instead.
+
+`build`, `test`, `stop` and `clean` wait for each other if they are for the same
+environment, and `exec` and `shell` wait until modules are installed.
 
 Modules stay as they are while they meet the requirements. To get newer releases,
 use `clean`. `--no-cache` makes `build` and `test` neither use nor save a cache; it
 has no effect on modules that a container has already.
 
 Caches are in `upt-cip2/dependencies` in the user's cache directory (on Linux,
-`~/.cache`), or in the directory that `UPT_CIP2_CACHE_DIR` names. Only the newest
-one of each target is kept.
+`~/.cache`), or in `dependencies` in the directory that `UPT_CIP2_CACHE_DIR` names.
+Only the newest one of each target is kept. The locks that commands wait for are
+there too, so use the same directory for all commands.
 
 ## Building
 
@@ -218,7 +230,8 @@ installed could use it until then. If the repository is private, that includes
 reading its contents.
 
 The modules that a run installs are [kept](#cached-modules) in the repository's
-GitHub Actions cache for later runs. GitHub does not let other branches use what a
+GitHub Actions cache for later runs. Each month (in UTC) starts without any, so that
+newer releases get tested. GitHub does not let other branches use what a
 pull request saves, and the workflow does not use the cache at all for the events
 `pull_request_target` and `workflow_run`. A job that publishes something should not
 use this cache. To install everything in every run, use `cache: false` in the same

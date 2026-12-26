@@ -4,7 +4,7 @@
 //!     cargo test --test docker -- --ignored
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 
 /// A scratch project whose environments are discarded with it.
 struct Project(PathBuf);
@@ -22,13 +22,17 @@ impl Project {
         std::fs::write(self.0.join("cip2.toml"), format!("schema = 1\n{toml}")).unwrap();
     }
 
-    fn run_in(&self, dir: &Path, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_upt-cip2"))
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_upt-cip2"));
+        command
             .args(args)
-            .current_dir(dir)
-            .env("UPT_CIP2_CACHE_DIR", self.cache())
-            .output()
-            .unwrap()
+            .current_dir(&self.0)
+            .env("UPT_CIP2_CACHE_DIR", self.cache());
+        command
+    }
+
+    fn run_in(&self, dir: &Path, args: &[&str]) -> Output {
+        self.command(args).current_dir(dir).output().unwrap()
     }
 
     /// Not in the project, which gets copied and mounted.
@@ -850,7 +854,7 @@ fn cached(project: &Project) -> Vec<PathBuf> {
         }
     }
     let mut found = Vec::new();
-    add(&project.cache(), &mut found);
+    add(&project.cache().join("dependencies"), &mut found);
     found.sort();
     found
 }
@@ -1009,6 +1013,218 @@ fn the_authoring_environment_has_its_own_cache() {
     assert!(warm.contains("author: using the modules in"), "{warm}");
     assert!(!warm.contains("cached the modules in"), "{warm}");
     project.ok(&["exec", "--author", "--", "perl", "-MConvert::Base32", "-e1"]);
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn other_system_packages_need_another_cache() {
+    // Nothing else uses an image with this package, so it can be replaced.
+    let project = testable("cache-packages", "", "ok 1;");
+    project.configure(
+        "[build]\nperl = '5.44.0'\n[test]\npackages = ['hello']\n[matrix]\nperl = ['5.44.0']",
+    );
+    assert!(test_with(&project, &[]).0);
+    let before = project.ok(&["cache"]);
+    assert!(before.contains("sha256"), "{before}");
+    let id = project.ok(&["exec", "--", "hostname"]);
+    let docker = |args: &[&str]| {
+        let out = Command::new("docker").args(args).output().unwrap();
+        assert!(out.status.success(), "docker {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let image = docker(&["container", "inspect", "--format", "{{.Config.Image}}", &id]);
+    let tag = docker(&[
+        "image",
+        "inspect",
+        "--format",
+        "{{index .RepoTags 0}}",
+        &image,
+    ]);
+    project.ok(&["stop-all"]);
+
+    // The same recipe and base, built after a new version was released.
+    let made = docker(&[
+        "run",
+        "--detach",
+        "--user",
+        "root",
+        &tag,
+        "sed",
+        "-i",
+        "/^Package: hello$/,/^$/s/^Version: .*/&+newer/",
+        "/var/lib/dpkg/status",
+    ]);
+    docker(&["wait", &made]);
+    docker(&["commit", "--change", "USER cip", &made, &tag]);
+    docker(&["rm", &made]);
+    let after = project.ok(&["cache"]);
+    let (ok, err) = test_with(&project, &[]);
+    project.ok(&["stop-all"]);
+    docker(&["rmi", &tag]);
+    assert!(after.contains("none yet"), "{before}\n{after}");
+    assert!(ok && err.contains("no cached modules"), "{err}");
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn modules_are_not_shared_with_runs_that_pass_variables() {
+    let project = testable(
+        "cache-passed",
+        &format!(
+            "{PLAIN}\n[hooks]\npost_test = [['sh', '-c', 'echo \"type=$ALIEN_INSTALL_TYPE\"']]"
+        ),
+        "ok 1;",
+    );
+    assert!(test_with(&project, &[]).0);
+    let files = cached(&project);
+    let saved = std::fs::read(&files[0]).unwrap();
+    let passed = || {
+        let out = project
+            .command(&["test", "--pass-env", "ALIEN_INSTALL_TYPE"])
+            .env("ALIEN_INSTALL_TYPE", "system")
+            .output()
+            .unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{err}");
+        assert!(err.contains("type=system"), "{err}");
+        assert!(
+            err.contains("installing dependencies: Convert::Base32\n"),
+            "{err}"
+        );
+        assert!(!err.contains("the modules in"), "{err}");
+        err
+    };
+
+    // Neither in a container that has modules, nor in a new one with a warm cache.
+    assert!(passed().contains("--pass-env may have an effect"));
+    assert!(passed().contains("--pass-env may have an effect"));
+    project.ok(&["stop-all"]);
+    passed();
+    assert_eq!(cached(&project), files);
+    assert_eq!(std::fs::read(&files[0]).unwrap(), saved);
+
+    // Nor does a later run use what was installed with the variable.
+    let (ok, after) = test_with(&project, &[]);
+    assert!(ok && after.contains("for another configuration"), "{after}");
+    assert!(
+        after.contains("installing dependencies: Convert::Base32\n"),
+        "{after}"
+    );
+
+    // A token has no such effect.
+    let out = project
+        .command(&["test", "--pass-env", "GITHUB_TOKEN"])
+        .env("GITHUB_TOKEN", "not a real one")
+        .output()
+        .unwrap();
+    let token = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{token}");
+    assert!(!token.contains("installing"), "{token}");
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn modules_that_were_installed_do_not_outlast_that_setting() {
+    let project = testable("cache-opt-out", PLAIN, "ok 1;");
+    let configure = |install: bool| {
+        project.configure(&format!(
+            "[build]\nperl = '5.44.0'\n[test]\ninstall_dependencies = {install}\n{PLAIN}"
+        ));
+    };
+    assert!(test_with(&project, &[]).0);
+
+    // First in the same container, then in a new one that could use the cache.
+    configure(false);
+    let (ok, kept) = test_with(&project, &[]);
+    assert!(kept.contains("for another configuration"), "{kept}");
+    assert!(
+        !ok && kept.contains("Can't locate Convert/Base32.pm"),
+        "{kept}"
+    );
+    project.ok(&["stop-all"]);
+    let (ok, new) = test_with(&project, &[]);
+    assert!(new.contains("no cached modules"), "{new}");
+    assert!(
+        !ok && new.contains("Can't locate Convert/Base32.pm"),
+        "{new}"
+    );
+
+    configure(true);
+    let (ok, again) = test_with(&project, &[]);
+    assert!(ok && again.contains("installing dependencies"), "{again}");
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn concurrent_runs_install_and_save_one_at_a_time() {
+    let project = testable("cache-concurrent", PLAIN, "ok 1;");
+    let start = || {
+        project
+            .command(&["test"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let runs: Vec<Child> = (0..3).map(|_| start()).collect();
+    let errs: Vec<String> = runs
+        .into_iter()
+        .map(|run| {
+            let out = run.wait_with_output().unwrap();
+            let err = String::from_utf8(out.stderr).unwrap();
+            assert!(out.status.success(), "{err}");
+            err
+        })
+        .collect();
+    let count = |what: &str| errs.iter().filter(|err| err.contains(what)).count();
+    assert!(count("waiting for another command") >= 2, "{errs:?}");
+    assert_eq!(count("installing dependencies"), 1, "{errs:?}");
+    assert_eq!(count("cached the modules in"), 1, "{errs:?}");
+    assert_eq!(count("not caching"), 0, "{errs:?}");
+    assert_eq!(cached(&project).len(), 1);
+
+    project.ok(&["stop-all"]);
+    let (ok, warm) = test_with(&project, &[]);
+    assert!(ok && warm.contains("using the modules in"), "{warm}");
+    assert!(!warm.contains("installing dependencies"), "{warm}");
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn modules_are_not_saved_while_another_command_could_change_them() {
+    let project = testable("cache-session", PLAIN, "ok 1;");
+    // Returns once the command runs.
+    let open = || {
+        let mut child = project
+            .command(&["exec", "--", "sh", "-c", "echo up; exec sleep 300"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut up = [0; 3];
+        let out = child.stdout.as_mut().unwrap();
+        std::io::Read::read_exact(out, &mut up).unwrap();
+        child
+    };
+    let refused = "not caching the installed modules, as another command is running";
+
+    // Both an open command and what is left of one that was killed.
+    for killed in [false, true] {
+        let mut session = open();
+        if killed {
+            session.kill().unwrap();
+            session.wait().unwrap();
+        }
+        let (ok, err) = test_with(&project, &[]);
+        assert!(ok && err.contains(refused), "{err}");
+        assert_eq!(cached(&project), Vec::<PathBuf>::new());
+        // It does not keep the environment from being removed.
+        project.ok(&["stop-all"]);
+        let _ = session.kill();
+        let _ = session.wait();
+    }
+    let (ok, err) = test_with(&project, &[]);
+    assert!(ok && err.contains("cached the modules in"), "{err}");
 }
 
 #[test]

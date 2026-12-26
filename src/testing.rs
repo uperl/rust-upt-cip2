@@ -7,7 +7,8 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::build::Archive;
-use crate::cache::{Cache, Dependencies};
+use crate::cache::{self, Cache, Dependencies};
+use crate::lock;
 use crate::target::Target;
 use crate::{docker, environment, requirement};
 
@@ -99,9 +100,16 @@ pub fn test(
     pass_env: &[String],
     cache: &Cache,
 ) -> Result<()> {
+    let none = Cache::disabled();
+    let cache = if cache::affected_by(pass_env) {
+        &none
+    } else {
+        cache
+    };
+    let run = environment::lock(root, target)?;
     let container = environment::ensure(root, target, cache)?;
     // The second time, there are no modules left to discard.
-    while !attempt(root, target, archive, pass_env, cache, &container)? {}
+    while !attempt(root, target, archive, pass_env, cache, &container, &run)? {}
     Ok(())
 }
 
@@ -114,6 +122,7 @@ fn attempt(
     pass_env: &[String],
     cache: &Cache,
     container: &str,
+    lock: &lock::Run,
 ) -> Result<bool> {
     let unpacked = docker::capture_with_input(
         &[
@@ -136,7 +145,7 @@ fn attempt(
     let run = Run {
         target,
         container,
-        modules: environment::dependencies(root, target, container, cache, pass_env)?,
+        modules: environment::dependencies(root, target, container, cache, lock, pass_env)?,
         dir,
         dist: format!("{dir}/dist/{name}"),
         // Only the names. Docker reads the values from the environment, so that

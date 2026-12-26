@@ -193,6 +193,14 @@ pub fn image_label(image: &str, name: &str) -> Result<String> {
     capture(&["image", "inspect", "--format", &format, image])
 }
 
+/// Whether any command runs in a container, other than the one it was made with.
+/// That includes a command whose `docker exec` was killed.
+pub fn busy(container: &str) -> Result<bool> {
+    let format = "{{len .ExecIDs}}";
+    let running = capture(&["container", "inspect", "--format", format, container])?;
+    Ok(running != "0")
+}
+
 /// Run docker for its effect. Its output goes to stderr, keeping stdout for the
 /// command's own result.
 pub fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<()> {
