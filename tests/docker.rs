@@ -1457,6 +1457,128 @@ fn toolchains_are_native_in_a_32_bit_environment() {
 
 #[test]
 #[ignore = "needs docker"]
+fn an_environment_has_the_toolchains_that_its_cache_was_looked_up_for() {
+    let project = testable(
+        "toolchains-moved",
+        &format!("[test.toolchains]\ngo = '1.26'\n{PLAIN}"),
+        "ok 1;",
+    );
+    // From now on, the index can have only one other release, which does not exist.
+    let shim = project.cache().join("bin");
+    std::fs::create_dir_all(&shim).unwrap();
+    let real = Command::new("sh")
+        .args(["-c", "command -v docker"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    let index = serde_json::json!([{
+        "version": "go1.26.999", "stable": true, "files": [{
+            "filename": "go1.26.999.linux-amd64.tar.gz", "os": "linux", "arch": "amd64",
+            "sha256": "0".repeat(64), "kind": "archive",
+        }],
+    }]);
+    std::fs::write(shim.join("index"), index.to_string()).unwrap();
+    let script = format!(
+        "#!/bin/sh\ncase \" $* \" in *' curl '*) exec cat '{}';; esac\nexec {} \"$@\"\n",
+        shim.join("index").display(),
+        real.trim()
+    );
+    std::fs::write(shim.join("docker"), script).unwrap();
+    let executable = Command::new("chmod")
+        .arg("+x")
+        .arg(shim.join("docker"))
+        .status();
+    assert!(executable.unwrap().success());
+    let path = format!("{}:{}", shim.display(), std::env::var("PATH").unwrap());
+    let moved = |args: &[&str]| {
+        let out = project.command(args).env("PATH", &path).output().unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        (String::from_utf8(out.stdout).unwrap(), err)
+    };
+
+    let before = project.ok(&["cache", "--json"]);
+    assert!(project.ok(&["status"]).ends_with("created"));
+    let entry: serde_json::Value = serde_json::from_str(&before).unwrap();
+    let (_, err) = moved(&["test"]);
+    assert!(!err.contains("1.26.999"), "{err}");
+    assert!(err.contains("no cached modules"), "{err}");
+    let file = PathBuf::from(entry["path"].as_str().unwrap());
+    assert_eq!(cached(&project), [file]);
+    assert_eq!(moved(&["cache", "--json"]).0.trim(), before);
+
+    // A cache that is put there before the first start is used.
+    project.ok(&["stop-all"]);
+    project.ok(&["cache"]);
+    let (_, err) = moved(&["test"]);
+    assert!(err.contains("using the modules in"), "{err}");
+    assert!(!err.contains("installing dependencies"), "{err}");
+
+    // The next environment does see the other release.
+    project.ok(&["stop-all"]);
+    let (_, err) = moved(&["cache"]);
+    assert!(err.contains("go 1.26 is 1.26.999"), "{err}");
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn modules_are_not_saved_after_toolchains_were_changed() {
+    let toolchains = "rust = '1.85.1'\ngo = '1.26'\nzig = '0.14.1'";
+    let project = testable(
+        "toolchains-changed",
+        &format!("[test.toolchains]\n{toolchains}\n{PLAIN}"),
+        "ok 1;",
+    );
+    let refused = "as something changed the toolchains or their configuration";
+    for change in [
+        "echo >> \"$(rustup which rustc)\"",
+        "cp ~/.cargo/bin/rustup ~/.cargo/bin/new; mv ~/.cargo/bin/new ~/.cargo/bin/rustc",
+        "echo '[build]' > ~/.cargo/config.toml",
+        "go env -w GOFLAGS=-trimpath",
+    ] {
+        project.ok(&["exec", "--", "sh", "-c", change]);
+        let (ok, err) = test_with(&project, &[]);
+        assert!(ok && err.contains(refused), "{change}: {err}");
+        assert_eq!(cached(&project), Vec::<PathBuf>::new(), "{change}");
+        project.ok(&["stop-all"]);
+    }
+
+    // Other things that they keep, and a restart, do not matter.
+    project.ok(&["exec", "--", "sh", "-c", COMPILE]);
+    let other =
+        "mkdir -p ~/.cargo/registry && touch ~/.cargo/registry/x && rustup set profile default";
+    project.ok(&["exec", "--", "sh", "-c", other]);
+    let id = project.ok(&["exec", "--", "hostname"]);
+    let stopped = Command::new("docker")
+        .args(["stop", "-t", "1", &id])
+        .output()
+        .unwrap();
+    assert!(stopped.status.success());
+    let (ok, err) = test_with(&project, &[]);
+    assert!(ok && err.contains("cached the modules in"), "{err}");
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn modules_are_not_saved_if_installing_them_changes_a_toolchain() {
+    let project = Project::new(
+        "toolchains-hook",
+        "[build]\nperl = '5.44.0'\ntoolchains.rust = '1.85.1'
+[hooks]\npre_build = [
+  ['upt', 'cpan', 'install', '--no-test', 'Convert::Base32'],
+  ['sh', '-c', 'echo >> \"$(rustup which rustc)\"'],
+]",
+    );
+    write_module(&project, "1.00");
+    std::fs::write(project.0.join("Makefile.PL"), MAKEFILE_PL).unwrap();
+    let out = project.run_in(&project.0, &["build", "--output", "out"]);
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("something changed the toolchains"), "{err}");
+    assert_eq!(cached(&project), Vec::<PathBuf>::new());
+}
+
+#[test]
+#[ignore = "needs docker"]
 fn a_toolchain_that_does_not_exist_leaves_nothing_behind() {
     for (toolchain, want) in [
         ("go = '1.26.999'", "there is no Go release for '1.26.999'"),

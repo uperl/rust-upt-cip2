@@ -43,6 +43,18 @@ packages=$(dpkg-query --show --showformat '${Package}:${Architecture} ${Version}
 echo "$packages" | LC_ALL=C sort | sha256sum | cut -d ' ' -f 1
 "#;
 
+/// Prints a digest of what decides how the toolchains of `image` compile, apart from
+/// the environment. Not what they download, or anything else that they keep. The time
+/// of the last change, which nothing can set, is much faster than reading everything.
+/// It is different in each container.
+const TOOLCHAINS: &str = r#"
+set -e
+cd
+found=$(find /opt/cip2 .rustup/toolchains .cargo/bin .cargo/config .cargo/config.toml \
+    .config/go/env ! -type d -printf '%p %y %m %s %l %C@\n' 2> /dev/null || true)
+echo "$found" | LC_ALL=C sort | sha256sum | cut -d ' ' -f 1
+"#;
+
 /// What [`TREE`] prints if there are no modules.
 const EMPTY: &str = "empty";
 
@@ -256,6 +268,15 @@ impl<'a> Modules<'a> {
             .context("reading the installed modules")
     }
 
+    /// Digest of the toolchains, if the target has any.
+    fn toolchains(&self) -> Result<String> {
+        if self.target.toolchains.is_empty() {
+            return Ok(String::new());
+        }
+        self.script(TOOLCHAINS, "")
+            .context("reading the toolchains")
+    }
+
     fn record(&self, tree: &str) -> Result<()> {
         let state = format!("{} {tree}", self.identity);
         self.script(RECORD, &state).map(drop)
@@ -296,8 +317,8 @@ impl<'a> Modules<'a> {
     }
 }
 
-/// Take over a container that was just created, with modules from the cache if
-/// there are any.
+/// Take over a container that was just started for the first time, with modules from
+/// the cache if there are any.
 pub fn create(
     cache: &Cache,
     root: &str,
@@ -309,7 +330,9 @@ pub fn create(
     if let Some(entry) = cache.at(root, target, modules.identity.clone()) {
         modules.restore(&entry.path);
     }
-    modules.record(&modules.tree()?)
+    modules.record(&modules.tree()?)?;
+    let script = r#"echo "$2" > ~/.upt-cip2/toolchains"#;
+    modules.script(script, &modules.toolchains()?).map(drop)
 }
 
 /// The modules in a container that CIP2 is about to install more in.
@@ -418,7 +441,23 @@ impl<'a> Dependencies<'a> {
         }
     }
 
+    /// Whether the toolchains are no longer those that the environment was created
+    /// with, for example because of `rustup`. The identity has only their versions.
+    fn toolchains_changed(&self) -> Result<bool> {
+        let original = self.modules.script("cat ~/.upt-cip2/toolchains", "")?;
+        Ok(self.modules.toolchains()? != original)
+    }
+
     fn try_save(&self) -> Result<()> {
+        // Before and after they were used, as this never changes back.
+        if self.toolchains_changed()? {
+            self.refuse(&format!(
+                "something changed the toolchains or their configuration; \
+                 'upt cip2 stop {}' starts over",
+                self.modules.target.option()
+            ));
+            return Ok(());
+        }
         if !self.managed {
             self.refuse(&format!(
                 "something other than CIP2 changed them; 'upt cip2 stop {}' starts over",

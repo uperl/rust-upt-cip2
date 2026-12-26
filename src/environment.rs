@@ -85,11 +85,36 @@ fn find(root: &str, id: &str) -> Result<Option<Container>> {
     Ok(found.into_iter().next())
 }
 
-/// The running container for a target, created or restarted as needed. A new one
-/// starts with the modules in the cache. The caller has a lock, a [`Run`] or a
+/// The running container for a target, created or started as needed. The first time
+/// it starts, it gets the modules in the cache. The caller has a lock, a [`Run`] or a
 /// [`Session`].
 pub fn ensure(root: &Path, target: &Target, cache: &Cache) -> Result<String> {
     let root = root_str(root)?;
+    let container = find_or_create(root, target)?;
+    let id = container.id;
+    match container.state.as_str() {
+        "running" => {}
+        "created" => {
+            let recipe = recipe(target)?;
+            let started = docker::capture(&["start", &id])
+                .and_then(|_| cache::create(cache, root, target, &recipe, &id));
+            if let Err(err) = started {
+                // It has nothing in it yet that anyone could miss.
+                let _ = docker::capture(&["rm", "--force", &id]);
+                return Err(err.context(format!("starting the environment for '{}'", target.id)));
+            }
+        }
+        _ => {
+            docker::capture(&["start", &id])
+                .with_context(|| format!("restarting the environment for '{}'", target.id))?;
+        }
+    }
+    Ok(id)
+}
+
+/// The container for a target, which may not be running. From when it is created, its
+/// image and with it the versions of its toolchains are settled.
+fn find_or_create(root: &str, target: &Target) -> Result<Container> {
     let mut spec = Spec::new(root, target)?;
     let digest = spec.digest()?;
 
@@ -103,11 +128,7 @@ pub fn ensure(root: &Path, target: &Target, cache: &Cache) -> Result<String> {
                 target.option()
             );
         }
-        if container.state != "running" {
-            docker::capture(&["start", &container.id])
-                .with_context(|| format!("restarting the environment for '{}'", target.id))?;
-        }
-        return Ok(container.id);
+        return Ok(container);
     }
 
     // Checked before the container exists, and created from the same image ID,
@@ -144,14 +165,10 @@ pub fn ensure(root: &Path, target: &Target, cache: &Cache) -> Result<String> {
 
     let id = docker::capture(&args)
         .with_context(|| format!("creating the environment for '{}'", target.id))?;
-    let started = docker::capture(&["start", &id])
-        .and_then(|_| cache::create(cache, root, target, &spec.recipe, &id));
-    if let Err(err) = started {
-        // By id, so this can only be the container just created.
-        let _ = docker::capture(&["rm", "--force", &id]);
-        return Err(err.context(format!("starting the environment for '{}'", target.id)));
-    }
-    Ok(id)
+    Ok(Container {
+        id,
+        state: "created".to_string(),
+    })
 }
 
 /// Wait until no other command builds, tests or removes this environment.
@@ -205,21 +222,14 @@ pub fn list(toolchains: &BTreeMap<Tool, String>) -> String {
     all.join(", ")
 }
 
-/// Where a target's modules are cached. This depends on its image, which is
-/// prepared if necessary.
+/// Where the modules in a target's environment are cached. This depends on its image,
+/// so the environment is created if necessary, but not started: until then, a cache
+/// that is put there will be used.
 pub fn cache_entry(root: &Path, target: &Target, cache: &Cache) -> Result<Option<Entry>> {
     let root = root_str(root)?;
-    let mut spec = Spec::new(root, target)?;
-    // One that exists keeps its toolchains.
-    if let Some(container) = find(root, &target.id)?
-        && docker::label(&container.id, CONFIG)? == spec.digest()?
-    {
-        let image = docker::label(&container.id, IMAGE)?;
-        return cache.entry(root, target, &image, &docker::image_of(&container.id)?);
-    }
-    spec.recipe.resolve()?;
-    let id = spec.recipe.prepare()?;
-    cache.entry(root, target, &spec.recipe.image()?, &id)
+    let (_session, container) = Session::new(root, &target.id, || find_or_create(root, target))?;
+    let image = docker::label(&container.id, IMAGE)?;
+    cache.entry(root, target, &image, &docker::image_of(&container.id)?)
 }
 
 fn container_name(root: &str, id: &str) -> String {

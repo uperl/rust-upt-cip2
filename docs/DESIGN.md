@@ -484,6 +484,11 @@ with a part of one. A container is labelled with the versions it has. Whether it
 configuration is current depends only on the selectors, so a new upstream release
 does not make existing environments unusable.
 
+Looking up a target's cache creates its container without starting it. The container
+gets its modules when it first starts. So a cache that something else puts in place,
+as the GitHub workflow does, is always for the toolchains that will be used. If the
+toolchains in a container change after that, its modules are not cached.
+
 ## Diagnostics and validation
 
 For each run, report the selected profile, actual backend and environment,

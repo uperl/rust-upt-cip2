@@ -26,7 +26,7 @@ it is also available as `upt cip2`.
 | `upt cip2 status` | List this project's environments |
 | `upt cip2 stop [TARGET]` | Discard one environment, but not its cached modules |
 | `upt cip2 stop-all` | Discard all of this project's environments, in the same way |
-| `upt cip2 cache [TARGET] [--json]` | Show where a target's modules are cached |
+| `upt cip2 cache [TARGET] [--json]` | Show where a target's modules are cached, creating its environment if there is none |
 | `upt cip2 clean [TARGET]` | Discard one environment and its cached modules |
 | `upt cip2 clean-all` | Discard all of this project's environments and cached modules |
 
@@ -97,7 +97,8 @@ toolchains.rust = "nightly"     # and Go 1.26, as for every target
 They work on `x86_64` and `i686`, if upstream has that version for it. A toolchain
 that is not available is an error; nothing else is used instead. They come before
 system packages in `PATH`, and are there for prerequisites, hooks, tests and shells.
-Rust has `rustc`, `cargo`, `rustfmt` and `rustup`, which can add more.
+Rust has `rustc`, `cargo`, `rustfmt` and `rustup`. That can add more, but then CIP2
+does not cache the modules in that environment.
 
 CIP2 finds out what `stable`, or any selector that is not exact, means when it creates
 an environment, which needs the network. The environment keeps that version until
@@ -142,8 +143,9 @@ that was built for another one.
 Modules are saved after all of them were installed, and before any test runs. They
 are not saved if anything else changed them, such as a command in `upt cip2 shell`
 or a hook or test, or if such a command is still running. Nor are they if system
-packages changed while they were installed, for example because of a hook. CIP2 says
-so, and `stop` starts over.
+packages changed while they were installed, for example because of a hook, or if
+anything changed the [toolchains](#toolchains) or the configuration of Cargo or Go
+in the container. CIP2 says so, and `stop` starts over.
 
 All of them are removed and installed again, even in a container that you kept:
 
