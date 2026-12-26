@@ -55,6 +55,8 @@ found=$(find /opt/cip2 .rustup/toolchains .cargo/bin .cargo/config .cargo/config
 echo "$found" | LC_ALL=C sort | sha256sum | cut -d ' ' -f 1
 "#;
 
+const TOOLCHAINS_CHANGED: &str = "something changed the toolchains or their configuration";
+
 /// What [`TREE`] prints if there are no modules.
 const EMPTY: &str = "empty";
 
@@ -232,11 +234,20 @@ struct Modules<'a> {
     packages: String,
     /// Known even if no cache is used, as a later command may use one.
     identity: String,
+    /// What [`TOOLCHAINS`] printed, or nothing if the target has none.
+    toolchains: String,
 }
 
 fn packages(container: &str) -> Result<String> {
     docker::capture(&["exec", container, "sh", "-c", PACKAGES])
         .context("listing the system packages")
+}
+
+fn toolchains(target: &Target, container: &str) -> Result<String> {
+    if target.toolchains.is_empty() {
+        return Ok(String::new());
+    }
+    docker::capture(&["exec", container, "sh", "-c", TOOLCHAINS]).context("reading the toolchains")
 }
 
 impl<'a> Modules<'a> {
@@ -250,7 +261,18 @@ impl<'a> Modules<'a> {
             // Not what its recipe is now, as toolchains may have newer versions.
             identity: identity(target, &docker::label(container, IMAGE)?, &base, &packages)?,
             packages,
+            toolchains: toolchains(target, container)?,
         })
+    }
+
+    /// Whether the toolchains are no longer those that the environment was created
+    /// with, for example because of `rustup`. Its image has only their versions.
+    fn toolchains_changed(&self) -> Result<bool> {
+        if self.target.toolchains.is_empty() {
+            return Ok(false);
+        }
+        let original = self.script("cat ~/.upt-cip2/toolchains", "")?;
+        Ok(self.toolchains != original)
     }
 
     fn announce(&self, what: &str) {
@@ -266,15 +288,6 @@ impl<'a> Modules<'a> {
     fn tree(&self) -> Result<String> {
         self.script(TREE, "")
             .context("reading the installed modules")
-    }
-
-    /// Digest of the toolchains, if the target has any.
-    fn toolchains(&self) -> Result<String> {
-        if self.target.toolchains.is_empty() {
-            return Ok(String::new());
-        }
-        self.script(TOOLCHAINS, "")
-            .context("reading the toolchains")
     }
 
     fn record(&self, tree: &str) -> Result<()> {
@@ -330,9 +343,16 @@ pub fn create(
     if let Some(entry) = cache.at(root, target, modules.identity.clone()) {
         modules.restore(&entry.path);
     }
-    modules.record(&modules.tree()?)?;
-    let script = r#"echo "$2" > ~/.upt-cip2/toolchains"#;
-    modules.script(script, &modules.toolchains()?).map(drop)
+    let script = r#"mkdir -p ~/.upt-cip2; echo "$2" > ~/.upt-cip2/toolchains"#;
+    modules.script(script, &modules.toolchains)?;
+    // Last, for `is_created`.
+    modules.record(&modules.tree()?)
+}
+
+/// Whether [`create`] was completed for a running container.
+pub fn is_created(container: &str) -> Result<bool> {
+    let script = "test -s ~/.upt-cip2/state && echo yes || echo no";
+    Ok(docker::capture(&["exec", container, "sh", "-c", script])? == "yes")
 }
 
 /// The modules in a container that CIP2 is about to install more in.
@@ -350,8 +370,9 @@ pub struct Dependencies<'a> {
 }
 
 impl<'a> Dependencies<'a> {
-    /// If they were installed for another configuration, or with variables that were
-    /// passed on then or will be now, they are removed.
+    /// If they were installed for another configuration, with toolchains that were
+    /// changed since, or with variables that were passed on then or will be now, they
+    /// are removed.
     pub fn open(
         cache: &Cache,
         root: &str,
@@ -368,6 +389,19 @@ impl<'a> Dependencies<'a> {
             modules.identity = PASSED.to_string();
             entry = None;
         }
+        let changed = modules.toolchains_changed()?;
+        if changed {
+            if entry.take().is_some() {
+                modules.announce(&format!(
+                    "not caching the installed modules, as {TOOLCHAINS_CHANGED}; \
+                     'upt cip2 stop {}' starts over",
+                    target.option()
+                ));
+            }
+            // What is installed from now on is for the toolchains as they are, so it
+            // can stay in this container until they change again.
+            modules.identity = image::digest(&[&modules.identity, &modules.toolchains]);
+        }
 
         let busy = !run.alone() || docker::busy(container)?;
         let mut tree = modules.tree()?;
@@ -379,6 +413,8 @@ impl<'a> Dependencies<'a> {
                     busy,
                     if passed {
                         "--pass-env may have an effect on it"
+                    } else if changed {
+                        TOOLCHAINS_CHANGED
                     } else {
                         "the installed modules are for another configuration"
                     },
@@ -441,19 +477,11 @@ impl<'a> Dependencies<'a> {
         }
     }
 
-    /// Whether the toolchains are no longer those that the environment was created
-    /// with, for example because of `rustup`. The identity has only their versions.
-    fn toolchains_changed(&self) -> Result<bool> {
-        let original = self.modules.script("cat ~/.upt-cip2/toolchains", "")?;
-        Ok(self.modules.toolchains()? != original)
-    }
-
     fn try_save(&self) -> Result<()> {
-        // Before and after they were used, as this never changes back.
-        if self.toolchains_changed()? {
+        // Since they were used. The next command notices too, and removes the modules.
+        if toolchains(self.modules.target, self.modules.container)? != self.modules.toolchains {
             self.refuse(&format!(
-                "something changed the toolchains or their configuration; \
-                 'upt cip2 stop {}' starts over",
+                "{TOOLCHAINS_CHANGED}; 'upt cip2 stop {}' starts over",
                 self.modules.target.option()
             ));
             return Ok(());

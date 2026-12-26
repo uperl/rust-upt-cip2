@@ -13,7 +13,7 @@ use crate::cache::{self, Cache, Dependencies, Entry};
 use crate::config::Arch;
 use crate::docker::{self, Container};
 use crate::image::{self, Recipe, UPT_VERSION};
-use crate::lock::{Run, Session};
+use crate::lock::{Run, Session, Start};
 use crate::target::Target;
 use crate::toolchain::Tool;
 
@@ -87,33 +87,35 @@ fn find(root: &str, id: &str) -> Result<Option<Container>> {
 
 /// The running container for a target, created or started as needed. The first time
 /// it starts, it gets the modules in the cache. The caller has a lock, a [`Run`] or a
-/// [`Session`].
+/// [`Session`], but others may share that, so only one at a time does this.
 pub fn ensure(root: &Path, target: &Target, cache: &Cache) -> Result<String> {
     let root = root_str(root)?;
+    let _start = Start::new(root, &target.id)?;
     let container = find_or_create(root, target)?;
     let id = container.id;
-    match container.state.as_str() {
-        "running" => {}
-        "created" => {
-            let recipe = recipe(target)?;
-            let started = docker::capture(&["start", &id])
-                .and_then(|_| cache::create(cache, root, target, &recipe, &id));
-            if let Err(err) = started {
-                // It has nothing in it yet that anyone could miss.
-                let _ = docker::capture(&["rm", "--force", &id]);
-                return Err(err.context(format!("starting the environment for '{}'", target.id)));
-            }
-        }
-        _ => {
-            docker::capture(&["start", &id])
-                .with_context(|| format!("restarting the environment for '{}'", target.id))?;
+    let fresh = container.state == "created";
+    if container.state != "running" && !fresh {
+        docker::capture(&["start", &id])
+            .with_context(|| format!("restarting the environment for '{}'", target.id))?;
+    }
+    // If a command was killed while it did this, then no other one has used the
+    // container. Restarting it stops whatever is left of that command.
+    if fresh || !cache::is_created(&id)? {
+        let recipe = recipe(target)?;
+        let started = docker::capture(&["restart", "-t", "0", &id])
+            .and_then(|_| cache::create(cache, root, target, &recipe, &id));
+        if let Err(err) = started {
+            // It has nothing in it yet that anyone could miss.
+            let _ = docker::capture(&["rm", "--force", &id]);
+            return Err(err.context(format!("starting the environment for '{}'", target.id)));
         }
     }
     Ok(id)
 }
 
 /// The container for a target, which may not be running. From when it is created, its
-/// image and with it the versions of its toolchains are settled.
+/// image and with it the versions of its toolchains are settled. The caller has the
+/// lock [`Start`].
 fn find_or_create(root: &str, target: &Target) -> Result<Container> {
     let mut spec = Spec::new(root, target)?;
     let digest = spec.digest()?;
@@ -227,7 +229,10 @@ pub fn list(toolchains: &BTreeMap<Tool, String>) -> String {
 /// that is put there will be used.
 pub fn cache_entry(root: &Path, target: &Target, cache: &Cache) -> Result<Option<Entry>> {
     let root = root_str(root)?;
-    let (_session, container) = Session::new(root, &target.id, || find_or_create(root, target))?;
+    let (_session, container) = Session::new(root, &target.id, || {
+        let _start = Start::new(root, &target.id)?;
+        find_or_create(root, target)
+    })?;
     let image = docker::label(&container.id, IMAGE)?;
     cache.entry(root, target, &image, &docker::image_of(&container.id)?)
 }
@@ -384,6 +389,7 @@ pub fn stop_all(root: &Path) -> Result<()> {
 /// there was an environment.
 fn remove(root: &str, id: &str, cache: Option<&Cache>) -> Result<bool> {
     let _run = Run::new(root, id)?;
+    let _start = Start::new(root, id)?;
     if let Some(cache) = cache {
         cache.clean(root, Some(id))?;
     }

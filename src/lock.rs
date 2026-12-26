@@ -1,6 +1,6 @@
 //! Keeping commands that use the same environment out of each other's way.
 //!
-//! Each environment has two locks, which are files on the host that stay empty. They
+//! Each environment has three locks, which are files on the host that stay empty. They
 //! are not with the caches, as their place must not depend on a setting that two
 //! commands may have different values for.
 //!
@@ -8,6 +8,9 @@
 //! * `modules`, for its installed modules. A build or test has this one alone until
 //!   it has installed and saved them. `exec` and `shell` share it with each other
 //!   for as long as they run, so none can start in the meantime.
+//! * `start`, for creating, starting or removing its container. Whoever has one of the
+//!   others takes this one last, and only for that long. Sharing `modules` is not
+//!   enough, as the container may have been created without being started.
 //!
 //! A build or test does not wait for an `exec` or `shell` that was there first, as
 //! that may be open for hours. It does not cache what it installs then.
@@ -125,6 +128,18 @@ impl Run {
     /// Let others in, as no more modules will be installed.
     pub fn installed(&self) {
         self.modules.take();
+    }
+}
+
+/// Held while a container is created, started and given its modules, or removed.
+#[expect(dead_code, reason = "only held")]
+pub struct Start(Lock);
+
+impl Start {
+    pub fn new(root: &str, id: &str) -> Result<Self> {
+        let start = Lock::open(root, id, "start")?;
+        start.alone()?;
+        Ok(Start(start))
     }
 }
 

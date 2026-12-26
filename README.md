@@ -152,6 +152,8 @@ All of them are removed and installed again, even in a container that you kept:
 * if the distribution no longer requires one of them. Otherwise the tests would not
   notice that it still uses that module.
 * if they were installed for another configuration.
+* if the [toolchains](#toolchains) in the container, or the configuration of Cargo or
+  Go, changed since they were installed.
 * for `test --pass-env`, and in the next run without it, as a variable such as `CC`
   or `ALIEN_INSTALL_TYPE` can change what gets installed. These runs do not use the
   cache. `ALIEN_BUILD_GITHUB_TOKEN`, `GH_TOKEN` and `GITHUB_TOKEN` have no such

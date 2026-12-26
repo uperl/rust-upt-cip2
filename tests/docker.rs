@@ -1346,6 +1346,165 @@ fn modules_are_not_saved_while_another_command_could_change_them() {
     assert!(ok && err.contains("cached the modules in"), "{err}");
 }
 
+/// A `PATH` with a `docker` that first looks for its arguments in these cases of a
+/// shell's `case`.
+fn intercept_docker(project: &Project, cases: &str) -> String {
+    let real = Command::new("sh")
+        .args(["-c", "command -v docker"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    let dir = project.cache().join("bin");
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = format!(
+        "#!/bin/sh\ncase \" $* \" in {cases} esac\nexec {} \"$@\"\n",
+        real.trim()
+    );
+    std::fs::write(dir.join("docker"), script).unwrap();
+    let executable = Command::new("chmod")
+        .arg("+x")
+        .arg(dir.join("docker"))
+        .status();
+    assert!(executable.unwrap().success());
+    format!("{}:{}", dir.display(), std::env::var("PATH").unwrap())
+}
+
+fn wait_for(file: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while !file.exists() {
+        assert!(std::time::Instant::now() < deadline, "no {file:?}");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn only_one_command_starts_an_environment_that_cache_created() {
+    let project = testable("cache-start", PLAIN, "ok 1;");
+    assert!(test_with(&project, &[]).0);
+    project.ok(&["stop", "--perl", "5.44.0"]);
+
+    // `cache` stays at listing the packages of the image, which it does once there is
+    // a container. Restoring the modules takes a while.
+    let (listing, go) = (project.cache().join("listing"), project.cache().join("go"));
+    let path = intercept_docker(
+        &project,
+        &format!(
+            "*' run --rm '*dpkg-query*) touch '{}'; until [ -e '{}' ]; do sleep 0.1; done;;
+             *' --interactive '*restore.XXXX*) sleep 3;;",
+            listing.display(),
+            go.display()
+        ),
+    );
+    let start = |args: &[&str]| {
+        project
+            .command(args)
+            .env("PATH", &path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let lookup = start(&["cache"]);
+    wait_for(&listing);
+    assert!(project.ok(&["status"]).contains("created"));
+    let present = ["exec", "--", "perl", "-MConvert::Base32", "-e1"];
+    let users = [start(&present), start(&present), start(&["test"])];
+    let outs = users.map(|user| user.wait_with_output().unwrap());
+    std::fs::write(&go, "").unwrap();
+    assert!(lookup.wait_with_output().unwrap().status.success());
+
+    let mut restored = 0;
+    for out in outs {
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{err}");
+        assert!(!err.contains("perl-5.44.0: installing"), "{err}");
+        restored += err.matches("perl-5.44.0: using the modules in").count();
+    }
+    assert_eq!(restored, 1);
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn a_first_start_that_was_killed_is_done_again() {
+    let project = testable("cache-killed", PLAIN, "ok 1;");
+    assert!(test_with(&project, &[]).0);
+    project.ok(&["stop-all"]);
+    let restoring = project.cache().join("restoring");
+    let path = intercept_docker(
+        &project,
+        &format!(
+            "*' --interactive '*restore.XXXX*) touch '{}'; exec sleep 5;;",
+            restoring.display()
+        ),
+    );
+    let mut killed = project
+        .command(&["exec", "--", "true"])
+        .env("PATH", path)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(&restoring);
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    assert!(project.ok(&["status"]).ends_with("running"));
+    project.ok(&["exec", "--", "perl", "-MConvert::Base32", "-e1"]);
+    let (ok, err) = test_with(&project, &[]);
+    assert!(ok && !err.contains("perl-5.44.0: installing"), "{err}");
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn an_environment_from_before_there_were_toolchains_is_still_cached() {
+    let project = testable("cache-older", PLAIN, "ok 1;");
+    project.ok(&["exec", "--", "rm", "/home/cip/.upt-cip2/toolchains"]);
+    let (ok, err) = test_with(&project, &[]);
+    assert!(
+        ok && err.contains("perl-5.44.0: cached the modules in"),
+        "{err}"
+    );
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn modules_are_installed_again_after_toolchains_were_changed() {
+    let project = testable(
+        "toolchains-reused",
+        &format!("[test.toolchains]\nrust = '1.85.1'\n{PLAIN}"),
+        "ok 1;",
+    );
+    let (ok, err) = test_with(&project, &[]);
+    assert!(ok && err.contains("cached the modules in"), "{err}");
+    let before = std::fs::read(&cached(&project)[0]).unwrap();
+    let again = "installing everything again, as something changed the toolchains";
+
+    // Both for modules that were installed here and for those from the cache.
+    for change in [
+        "echo '[build]' > ~/.cargo/config.toml",
+        "echo >> \"$(rustup which rustc)\"",
+    ] {
+        project.ok(&["exec", "--", "sh", "-c", change]);
+        let (ok, err) = test_with(&project, &[]);
+        assert!(ok && err.contains(again), "{change}: {err}");
+        assert!(err.contains("installing dependencies: Convert::Base32"));
+        assert!(err.contains("not caching"), "{change}: {err}");
+
+        // Those are for the toolchains as they are now, so they can stay.
+        let (ok, err) = test_with(&project, &[]);
+        assert!(ok && !err.contains("installing"), "{change}: {err}");
+        assert!(err.contains("not caching"), "{change}: {err}");
+
+        // The cache is still the one for toolchains that were not changed.
+        assert_eq!(cached(&project).len(), 1, "{change}");
+        assert_eq!(std::fs::read(&cached(&project)[0]).unwrap(), before);
+        project.ok(&["stop-all"]);
+        let (ok, err) = test_with(&project, &[]);
+        assert!(ok && err.contains("using the modules in"), "{err}");
+        assert!(!err.contains("installing"), "{change}: {err}");
+    }
+}
+
 /// Compiles and runs a program with each toolchain, in a new directory. Both a
 /// `rust-toolchain.toml` and a `go.mod` ask for a version that is not there.
 const COMPILE: &str = r#"
@@ -1464,32 +1623,17 @@ fn an_environment_has_the_toolchains_that_its_cache_was_looked_up_for() {
         "ok 1;",
     );
     // From now on, the index can have only one other release, which does not exist.
-    let shim = project.cache().join("bin");
-    std::fs::create_dir_all(&shim).unwrap();
-    let real = Command::new("sh")
-        .args(["-c", "command -v docker"])
-        .output()
-        .unwrap();
-    let real = String::from_utf8(real.stdout).unwrap();
     let index = serde_json::json!([{
         "version": "go1.26.999", "stable": true, "files": [{
             "filename": "go1.26.999.linux-amd64.tar.gz", "os": "linux", "arch": "amd64",
             "sha256": "0".repeat(64), "kind": "archive",
         }],
     }]);
-    std::fs::write(shim.join("index"), index.to_string()).unwrap();
-    let script = format!(
-        "#!/bin/sh\ncase \" $* \" in *' curl '*) exec cat '{}';; esac\nexec {} \"$@\"\n",
-        shim.join("index").display(),
-        real.trim()
-    );
-    std::fs::write(shim.join("docker"), script).unwrap();
-    let executable = Command::new("chmod")
-        .arg("+x")
-        .arg(shim.join("docker"))
-        .status();
-    assert!(executable.unwrap().success());
-    let path = format!("{}:{}", shim.display(), std::env::var("PATH").unwrap());
+    let file = project.cache().join("index");
+    std::fs::create_dir_all(project.cache()).unwrap();
+    std::fs::write(&file, index.to_string()).unwrap();
+    let serve = format!("*' curl '*) exec cat '{}';;", file.display());
+    let path = intercept_docker(&project, &serve);
     let moved = |args: &[&str]| {
         let out = project.command(args).env("PATH", &path).output().unwrap();
         let err = String::from_utf8(out.stderr).unwrap();
